@@ -1,5 +1,6 @@
 """Application exceptions and centralised error handlers."""
 import logging
+import re
 
 from flask import Flask
 from werkzeug.exceptions import HTTPException
@@ -7,6 +8,30 @@ from werkzeug.exceptions import HTTPException
 from .response import error
 
 log = logging.getLogger(__name__)
+
+_URL_PASSWORD = re.compile(r"(://[^:/@\s]+:)[^@\s]+@")
+_PASSWORD_KV = re.compile(r"(password\s*=\s*)\S+", re.IGNORECASE)
+
+
+def describe_db_error(exc: Exception) -> str:
+    """One-line, credential-free description of a database error for server logs.
+
+    Includes the driver's own message (e.g. 'connection refused', 'password authentication failed',
+    'relation "users" does not exist') and the target host/database, never the password or the
+    bound query parameters.
+    """
+    orig = getattr(exc, "orig", None) or exc
+    detail = " ".join(str(orig).split())[:500]
+    detail = _PASSWORD_KV.sub(r"\1***", _URL_PASSWORD.sub(r"\1***@", detail))
+    target = ""
+    try:
+        from ..extensions import db
+
+        url = db.engine.url
+        target = f" [{url.drivername} host={url.host or '-'} db={url.database or '-'}]"
+    except Exception:  # pragma: no cover - outside an app context
+        pass
+    return f"{exc.__class__.__name__}/{orig.__class__.__name__}{target}: {detail}"
 
 
 class AppError(Exception):
@@ -64,8 +89,8 @@ def register_error_handlers(app: Flask) -> None:
             db.session.rollback()
         except Exception:  # pragma: no cover
             pass
-        log.error("Database unavailable: %s", exc.__class__.__name__)
-        return error("The database is unavailable right now. Please check that MySQL is running.", 503,
+        log.error("Database unavailable: %s", describe_db_error(exc))
+        return error("The database is unavailable right now. Please try again shortly.", 503,
                      "DB_UNAVAILABLE")
 
     @app.errorhandler(Exception)

@@ -121,7 +121,8 @@ def search_history(user_id: int, query: str, limit: int = 20) -> list[dict]:
         raise ValidationError("Query 'q' must be at least 2 characters.")
     rows = db.session.scalars(
         select(ChatMessage).where(ChatMessage.user_id == user_id,
-                                  ChatMessage.content.like(like_pattern(query.strip()), escape="\\"))
+                                  # ilike: case-insensitive on PostgreSQL too (as MySQL's collation was)
+                                  ChatMessage.content.ilike(like_pattern(query.strip()), escape="\\"))
         .order_by(ChatMessage.id.desc()).limit(limit)
     ).all()
     return [m.to_dict() for m in rows]

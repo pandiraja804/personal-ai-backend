@@ -41,6 +41,14 @@ def create_app(config_name: str | None = None) -> Flask:
 
     os.makedirs(app.config["UPLOAD_FOLDER"], exist_ok=True)
 
+    # Which database this process uses (never the password): confirms e.g. that Render's DATABASE_URL
+    # was picked up rather than the local MySQL fallback.
+    from sqlalchemy.engine import make_url
+
+    db_url = make_url(app.config["SQLALCHEMY_DATABASE_URI"])
+    logging.getLogger(__name__).info("Database: %s host=%s db=%s", db_url.drivername, db_url.host or "-",
+                                     db_url.database or "-")
+
     db.init_app(app)
     migrate.init_app(app, db, directory=os.path.join(os.path.dirname(app.root_path), "migrations"))
     cors.init_app(app, resources={r"/api/*": {"origins": app.config["CORS_ORIGINS"]}})

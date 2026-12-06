@@ -20,5 +20,8 @@ if __name__ == "__main__":
 app = create_app()
 
 if __name__ == "__main__":
-    app.run(host=os.getenv("HOST", "127.0.0.1"), port=int(os.getenv("PORT", "5000")),
+    # Production (e.g. Render) must listen on all interfaces and on the platform-assigned $PORT;
+    # local development stays on loopback. HOST/PORT env vars always win.
+    default_host = "0.0.0.0" if os.getenv("FLASK_ENV", "development") == "production" else "127.0.0.1"
+    app.run(host=os.getenv("HOST", default_host), port=int(os.getenv("PORT", "5000")),
             debug=app.config.get("DEBUG", False), use_reloader=os.environ["FLASK_RELOAD"] == "true")

@@ -5,7 +5,8 @@ Design:
 - Every job calls `reconcile(now)`, which executes whatever is due and not yet done. It is idempotent,
   so restarts, duplicate triggers, or a second process cannot create duplicate reminders.
 - On startup (and every 15 min) `reconcile` runs as a recovery pass for anything missed during downtime.
-- A MySQL advisory lock (GET_LOCK) ensures only one process runs the scheduler.
+- A database advisory lock (MySQL GET_LOCK / PostgreSQL pg_try_advisory_lock) ensures only one process
+  runs the scheduler.
 
 Timeline (Asia/Kolkata, configurable tracking window 09:00-21:00):
   09:00          daily goal prompt (+ yesterday's top recommendation)
@@ -207,8 +208,13 @@ def _acquire_lock(app: Flask) -> bool:
     global _lock_conn
     try:
         conn = db.engine.connect()
-        got = conn.execute(text("SELECT GET_LOCK(:n, 0)"), {"n": LOCK_NAME}).scalar()
-        if got == 1:
+        if conn.dialect.name == "postgresql":
+            # Session-level advisory lock: held until this connection closes, like MySQL GET_LOCK.
+            got = conn.execute(text("SELECT pg_try_advisory_lock(hashtext(:n))"), {"n": LOCK_NAME}).scalar()
+            conn.commit()  # end the implicit transaction; the session-level lock stays held
+        else:
+            got = conn.execute(text("SELECT GET_LOCK(:n, 0)"), {"n": LOCK_NAME}).scalar()
+        if got in (1, True):
             _lock_conn = conn  # keep the connection open to hold the lock for the process lifetime
             return True
         conn.close()

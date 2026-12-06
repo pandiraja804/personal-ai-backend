@@ -3,6 +3,7 @@ from sqlalchemy import text
 
 from ..extensions import db
 from ..utils.datetime_utils import now_local
+from ..utils.errors import describe_db_error
 from ..utils.response import error, success
 
 bp = Blueprint("health", __name__)
@@ -15,6 +16,8 @@ def health():
         db.session.execute(text("SELECT 1"))
     except Exception as exc:  # report, don't crash
         db_ok, db_error = False, exc.__class__.__name__
+        db.session.rollback()
+        current_app.logger.error("Health check: database unavailable: %s", describe_db_error(exc))
     from .. import code_fingerprint
     from ..services.document_service import PARSER_VERSION
 

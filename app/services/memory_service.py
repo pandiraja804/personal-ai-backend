@@ -141,8 +141,9 @@ def list_memories(user_id: int, category: str | None = None, q: str | None = Non
         stmt = stmt.where(PersonalMemory.category == category)
     if q:
         like = like_pattern(q.strip())
-        stmt = stmt.where(or_(PersonalMemory.title.like(like, escape="\\"),
-                              PersonalMemory.content.like(like, escape="\\")))
+        # ilike: case-insensitive on PostgreSQL too (MySQL's default collation already was).
+        stmt = stmt.where(or_(PersonalMemory.title.ilike(like, escape="\\"),
+                              PersonalMemory.content.ilike(like, escape="\\")))
     if not include_inactive:
         stmt = stmt.where(PersonalMemory.is_active.is_(True))
     rows = db.session.scalars(stmt.order_by(PersonalMemory.importance.desc(), PersonalMemory.id.desc())).all()

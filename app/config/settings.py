@@ -22,14 +22,51 @@ def _env(name: str, default: str | None = None) -> str | None:
     return value
 
 
+
 def build_database_uri(database_name: str | None = None) -> str:
+
+    # Render: Use PostgreSQL when DATABASE_URL is configured
+    if database_name is None:
+        database_url = _env("DATABASE_URL")
+
+        if database_url:
+            # Normalize PostgreSQL URL
+            if database_url.startswith("postgres://"):
+                database_url = database_url.replace(
+                    "postgres://",
+                    "postgresql://",
+                    1
+                )
+
+            # Explicitly use psycopg2 driver
+            if database_url.startswith("postgresql://"):
+                database_url = database_url.replace(
+                    "postgresql://",
+                    "postgresql+psycopg2://",
+                    1
+                )
+
+            return database_url
+
+    # Local: Retain existing MySQL configuration
     user = quote_plus(_env("DATABASE_USER", "") or "")
     password = quote_plus(_env("DATABASE_PASSWORD", "") or "")
     host = _env("DATABASE_HOST", "localhost")
     port = _env("DATABASE_PORT", "3306")
-    name = database_name or _env("DATABASE_NAME", "personal_ai_assistant")
+
+    name = database_name or _env(
+        "DATABASE_NAME",
+        "personal_ai_assistant"
+    )
+
     auth = f"{user}:{password}@" if password else f"{user}@"
-    return f"mysql+pymysql://{auth}{host}:{port}/{name}?charset=utf8mb4"
+
+    return (
+        f"mysql+pymysql://{auth}{host}:{port}/{name}"
+        "?charset=utf8mb4"
+    )
+
+
 
 
 class BaseConfig:
@@ -53,7 +90,10 @@ class BaseConfig:
     TRACKING_END_HOUR = int(_env("TRACKING_END_HOUR", "21"))
 
     SCHEDULER_ENABLED = (_env("SCHEDULER_ENABLED", "true") or "true").lower() == "true"
-    CORS_ORIGINS = (_env("CORS_ORIGINS", "http://localhost:4200") or "").split(",")
+    # Comma-separated exact origins (no wildcard), e.g. "http://localhost:4200,https://app.example.com".
+    # Whitespace and trailing slashes are ignored so a hand-typed Render env value still matches.
+    CORS_ORIGINS = [o.strip().rstrip("/") for o in (_env("CORS_ORIGINS", "http://localhost:4200") or "").split(",")
+                    if o.strip()]
     LOG_LEVEL = _env("LOG_LEVEL", "INFO")
     JSON_SORT_KEYS = False
 
