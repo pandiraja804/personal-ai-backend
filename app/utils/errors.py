@@ -43,6 +43,19 @@ def is_missing_table(exc: Exception) -> bool:
     return bool(args) and args[0] == 1146
 
 
+def is_missing_column(exc: Exception) -> bool:
+    """True when the driver says a column does not exist (PostgreSQL 42703, MySQL 1054).
+
+    This happens when the code is newer than the database schema, i.e. a migration was not applied
+    (e.g. users.password_hash before `flask db upgrade` ran the authentication migration).
+    """
+    orig = getattr(exc, "orig", None)
+    if getattr(orig, "pgcode", None) == "42703":
+        return True
+    args = getattr(orig, "args", None) or ()
+    return bool(args) and args[0] == 1054
+
+
 class AppError(Exception):
     status = 400
     code = "BAD_REQUEST"
@@ -113,6 +126,10 @@ def register_error_handlers(app: Flask) -> None:
         if is_missing_table(exc):
             log.error("Database schema missing (run `flask db upgrade`): %s", describe_db_error(exc))
             return error("The database schema is not set up yet. Please try again later.", 503,
+                         "DB_SCHEMA_MISSING")
+        if is_missing_column(exc):
+            log.error("Database schema is out of date (run `flask db upgrade`): %s", describe_db_error(exc))
+            return error("The database schema is not up to date. Please try again later.", 503,
                          "DB_SCHEMA_MISSING")
         log.error("Database programming error: %s", describe_db_error(exc))
         return error("An unexpected error occurred.", 500, "INTERNAL_ERROR")

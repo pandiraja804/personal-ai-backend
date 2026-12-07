@@ -6,7 +6,7 @@ from sqlalchemy.exc import ProgrammingError
 
 from app.extensions import db
 from app.services import ai_service, memory_service
-from app.utils.errors import AIServiceError, describe_db_error, is_missing_table
+from app.utils.errors import AIServiceError, describe_db_error, is_missing_column, is_missing_table
 
 ITEM = {"date": "2026-12-04", "start_time": "09:00", "end_time": "10:00", "activity": "Gym"}
 
@@ -59,6 +59,29 @@ def test_missing_table_returns_503_schema_missing(client, monkeypatch):
     monkeypatch.setattr(memory_service, "list_memories", boom)
     r = client.get("/api/v1/memory/memories")
     assert r.status_code == 503 and r.get_json()["error"]["code"] == "DB_SCHEMA_MISSING"
+
+
+def test_missing_column_is_detected_for_postgresql_and_mysql():
+    assert is_missing_column(_programming_error(pgcode="42703"))
+    assert is_missing_column(_programming_error(args=(1054, "Unknown column 'users.password_hash'")))
+    assert not is_missing_column(_programming_error(pgcode="42P01"))
+
+
+def test_unmigrated_auth_columns_return_503_not_500(client, monkeypatch):
+    """Regression: login against a database without the auth migration (no users.password_hash) was an
+    opaque HTTP 500. It must report the outdated schema instead."""
+    def boom(*a, **k):
+        raise _programming_error(pgcode="42703", args=("column users.password_hash does not exist",))
+
+    monkeypatch.setattr(db.session, "scalar", boom)
+    r = client.post("/api/v1/auth/login", json={"email": "a@example.com", "password": "whatever-123"})
+    assert r.status_code == 503 and r.get_json()["error"]["code"] == "DB_SCHEMA_MISSING"
+
+
+def test_health_reports_schema_up_to_date(client):
+    data = client.get("/api/v1/health").get_json()["data"]
+    assert data["schema_head"] and data["schema_revision"] == data["schema_head"]
+    assert data["schema_up_to_date"] is True
 
 
 def test_other_programming_errors_stay_500_without_leaking_sql(client, monkeypatch):

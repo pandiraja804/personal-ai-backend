@@ -19,21 +19,30 @@ def _session_payload(user) -> dict:
 
 @bp.post("/auth/login")
 def login():
-    from sqlalchemy import func, select
+    """Body: {"username": "...", "password": "..."} or the original {"email": "...", "password": "..."}.
+
+    The login name matches a user's username or email (case-insensitive), so either field works.
+    """
+    from sqlalchemy import func, or_, select
 
     from ..models import User
 
     data = get_json_body()
-    require_fields(data, "email", "password")
-    email = str(data["email"]).strip().lower()
+    has_email_only = data.get("username") in (None, "") and data.get("email") not in (None, "")
+    identifier_field = "email" if has_email_only else "username"
+    require_fields(data, identifier_field, "password")
+    identifier = str(data[identifier_field]).strip().lower()
     password = data["password"] if isinstance(data["password"], str) else ""
-    throttle_key = f"login:{email}"
+    throttle_key = f"login:{identifier}"
     check_throttle(throttle_key)
-    user = db.session.scalar(select(User).where(func.lower(User.email) == email))
-    # verify_password always runs a hash comparison, so unknown emails take as long as wrong passwords.
+    user = db.session.scalar(
+        select(User).where(or_(func.lower(User.username) == identifier, func.lower(User.email) == identifier))
+        .order_by(User.id).limit(1)
+    )
+    # verify_password always runs a hash comparison, so unknown users take as long as wrong passwords.
     if not verify_password(user.password_hash if user else None, password) or not user.is_active:
         record_failure(throttle_key)
-        raise AuthError("Invalid email or password.")
+        raise AuthError("Invalid username or password.")
     clear_failures(throttle_key)
     return success(_session_payload(user))
 

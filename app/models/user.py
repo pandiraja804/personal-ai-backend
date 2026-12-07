@@ -13,6 +13,8 @@ class User(TimestampMixin, db.Model):
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     name: Mapped[str] = mapped_column(String(120), nullable=False)
     email: Mapped[str | None] = mapped_column(String(255), unique=True)
+    # Optional login name (stored lower-case), e.g. "admin". Users can sign in with username or email.
+    username: Mapped[str | None] = mapped_column(String(64), unique=True)
     preferred_language: Mapped[str] = mapped_column(String(10), default="auto", nullable=False)
     timezone: Mapped[str] = mapped_column(String(64), default="Asia/Kolkata", nullable=False)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False, index=True)
@@ -26,7 +28,7 @@ class User(TimestampMixin, db.Model):
 
     def to_dict(self):
         return {
-            "id": self.id, "name": self.name, "email": self.email,
+            "id": self.id, "name": self.name, "email": self.email, "username": self.username,
             "preferred_language": self.preferred_language, "timezone": self.timezone,
             "is_active": self.is_active, "created_at": ser(self.created_at),
         }

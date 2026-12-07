@@ -7,10 +7,13 @@ services:
     runtime: python
     buildCommand: pip install -r requirements.txt
     # 1) apply Alembic migrations (additive, idempotent; the scheduler skips itself for CLI commands)
-    # 2) serve the app factory. `gunicorn app:app` does NOT work: the `app/` package shadows app.py.
+    # 2) create the admin login from ADMIN_USERNAME / ADMIN_PASSWORD if it does not exist yet
+    #    (idempotent, never overwrites a password, exits 0 even when skipped)
+    # 3) serve the app factory. `gunicorn app:app` does NOT work: the `app/` package shadows app.py.
     #    gunicorn binds 0.0.0.0:$PORT automatically. The timeout leaves room for two OpenAI calls.
     startCommand: >-
       flask --app app db upgrade &&
+      flask --app app auth init-admin &&
       gunicorn "app:create_app()" --workers 1 --threads 4 --timeout 120
     healthCheckPath: /api/v1/health
     envVars:
@@ -30,6 +33,10 @@ services:
       - key: SECRET_KEY            # long random value (>= 32 chars); signs login tokens
         sync: false
       - key: OPENAI_API_KEY
+        sync: false
+      - key: ADMIN_USERNAME
+        value: admin
+      - key: ADMIN_PASSWORD        # strong password (>= 8 chars); only used to create the admin once
         sync: false
       - key: CORS_ORIGINS          # e.g. http://localhost:4200,https://your-frontend.example.com
         sync: false

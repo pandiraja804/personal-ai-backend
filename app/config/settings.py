@@ -104,6 +104,14 @@ class BaseConfig:
         _env("LOGIN_LOCKOUT_MINUTES", "15")
     )
 
+    # Default admin account, created by `flask auth init-admin` only if it does not exist yet.
+    # The password is read from the environment (Render: dashboard env var), hashed, and never logged.
+    ADMIN_USERNAME = (_env("ADMIN_USERNAME", "admin") or "admin").strip().lower()
+    ADMIN_PASSWORD = _env("ADMIN_PASSWORD")
+    ADMIN_NAME = _env("ADMIN_NAME", "Admin")
+    # Fallback when ADMIN_PASSWORD is unset. Development only: production has none.
+    DEFAULT_ADMIN_PASSWORD = None
+
     # OpenAI configuration
     OPENAI_API_KEY = _env("OPENAI_API_KEY")
     OPENAI_MODEL = _env("OPENAI_MODEL", "gpt-4o-mini")
@@ -172,6 +180,8 @@ class BaseConfig:
 
 class DevelopmentConfig(BaseConfig):
     DEBUG = True
+    # Local development login admin / 1234 (ignored on Render, see `flask auth init-admin`).
+    DEFAULT_ADMIN_PASSWORD = "1234"
 
 
 class ProductionConfig(BaseConfig):
