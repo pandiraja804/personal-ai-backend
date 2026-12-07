@@ -106,7 +106,9 @@ def apply_date_reference(message: str, result: dict) -> dict:
     ent["window_label"] = window["label"]
     # "Dec 7 in the morning": only a date + period + filler words is also a plan question.
     leftover = strip_dates(message).replace(window["text"], " ", 1)
-    leftover = re.sub(r"(?i)\b(in|the|on|at|during|for|my|of|this|today|tomorrow|tonight)\b", " ", leftover)
+    # Question filler ("what about afternoon?", "and the evening?") is also allowed around the period.
+    leftover = re.sub(r"(?i)\b(in|the|on|at|during|for|my|of|this|today|tomorrow|tonight|what|about|how|and|"
+                      r"what's|whats|is|there|any|anything|then|also)\b", " ", leftover)
     plan_question = bool(_PLAN_WORDS.search(message)) or not re.sub(r"[\W_]+", "", leftover)
     if result["intent"] in _DAY_PLAN_INTENTS | {"SCHEDULE_QUERY_TIME"} and plan_question:
         # A period/range question is a filtered day plan; a single time picked from the range is dropped.
@@ -140,6 +142,9 @@ def _apply_date(message: str, result: dict) -> dict:
     if ref["kind"] == "error":
         ent.pop("date", None)
         ent["date_error"] = ref["reason"]
+        # "Feb 30 2026 plan?" is still a plan question: the handler reports the bad date.
+        if intent in _DAY_PLAN_INTENTS and _PLAN_WORDS.search(message) and not ent.get("time"):
+            result["intent"] = "TODAY_PLAN"
         return result
     if ref["kind"] == "range":
         ent["start_date"], ent["end_date"] = ref["start"].isoformat(), ref["end"].isoformat()
@@ -302,7 +307,7 @@ def _keyword_classify(message: str) -> dict:
     # "what at 1 PM?" / "what do I have at 3?" is a schedule lookup; "what happened at 9 PM in the
     # news?" is not, so a bare "what" needs the user (I/my/me) or a schedule word next to the time.
     if "time" in entities and (re.search(r"\b(enna|supposed)\b", text) or (
-            re.search(r"\bwhat\b", text) and (re.search(r"\b(i|my|me|scheduled|planned)\b", text)
+            re.search(r"\bwhat\b", text) and (re.search(r"\b(i|my|me|scheduled|planned|activit\w*|tasks?|plan|schedule)\b", text)
                                              or re.fullmatch(r"\s*what('s| is)?\s+(at|@)\s+[\d:.\sapm]+\??\s*",
                                                              text)))):
         return {"intent": "SCHEDULE_QUERY_TIME", "confidence": 0.5, "entities": entities}

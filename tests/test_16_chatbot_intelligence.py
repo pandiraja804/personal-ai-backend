@@ -99,6 +99,8 @@ CASES = [
     ("hi what my name", "PROFILE_QUERY", [f"Your name is {NAME}."], SCHEDULE_LEAK),   # reported bug
     # --- C. motivation (no schedule!)
     ("Motivate me.", "MOTIVATION", [], SCHEDULE_LEAK + MEMORY_LEAK),
+    ("Give me motivation", "MOTIVATION", [], SCHEDULE_LEAK + MEMORY_LEAK),
+    ("Give me motivation.", "MOTIVATION", [], SCHEDULE_LEAK),
     ("I feel tired.", "MOTIVATION", ["break"], SCHEDULE_LEAK),
     ("Give me some energy", "MOTIVATION", [], SCHEDULE_LEAK),
     ("I don't feel like working", "MOTIVATION", [], SCHEDULE_LEAK),

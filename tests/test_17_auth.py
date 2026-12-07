@@ -147,3 +147,20 @@ def test_cli_set_password_assigns_email_and_password(app, ctx):
     assert u.email == "me@example.com" and auth.verify_password(u.password_hash, "cli password 1")
     short = runner.invoke(args=["auth", "set-password", "--email", "me@example.com"], input="short\nshort\n")
     assert short.exit_code != 0
+
+
+@pytest.mark.parametrize("header", ["authorization", "x-user-id", "content-type"])
+def test_cors_preflight_allows_the_headers_the_frontend_sends(client, header):
+    """Regression: a missing header in allow_headers fails the browser preflight, and the UI shows
+    every request as 'Backend offline'."""
+    r = client.options("/api/v1/notifications", headers={
+        "Origin": "http://localhost:4200", "Access-Control-Request-Method": "GET",
+        "Access-Control-Request-Headers": header})
+    assert r.headers.get("Access-Control-Allow-Origin") == "http://localhost:4200"
+    assert header in r.headers.get("Access-Control-Allow-Headers", "").lower()
+
+
+def test_cors_rejects_unknown_origins(client):
+    r = client.options("/api/v1/notifications", headers={
+        "Origin": "https://evil.example.com", "Access-Control-Request-Method": "GET"})
+    assert "Access-Control-Allow-Origin" not in r.headers

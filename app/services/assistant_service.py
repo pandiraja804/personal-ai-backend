@@ -6,7 +6,7 @@ changes through a propose -> confirm -> apply flow (PendingAction). The model on
 import re
 from datetime import date, datetime, time, timedelta
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from ..extensions import db
 from ..models import PendingAction, ScheduleItem
@@ -648,11 +648,25 @@ def _free_time(user_id, session_id, message, cls, language):
                                                                      for a, b in gaps], "free_minutes": mins})
 
 
+def _is_new_session(session_id) -> bool:
+    """True when the message being handled is the first one in its chat session."""
+    from ..models import ChatMessage
+
+    if not session_id:
+        return True
+    return db.session.scalar(select(func.count(ChatMessage.id)).where(ChatMessage.session_id == session_id)) <= 1
+
+
 def _confirmation_hook(user_id, session_id, message, language):
     is_yes, is_no = bool(_YES.match(message)), bool(_NO.match(message))
     if not (is_yes or is_no):
         return None
     action = get_pending(user_id, session_id)
+    if not action and _is_new_session(session_id):
+        # A "yes" that starts a new conversation (API clients that send no session_id) answers the
+        # user's latest open question, as before. A "yes" typed in a different, ongoing conversation
+        # never applies a change proposed elsewhere.
+        action = get_pending(user_id)
     if not action:
         return None
     try:

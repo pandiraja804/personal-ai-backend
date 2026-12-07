@@ -135,6 +135,7 @@ RULES: list[IntentRule] = [
                                     r"\bwhat (should|must|do) i (be )?(do|doing|work on|working on)( right)? now\b"
                                     r"|\bwhat am i doing( right)? now\b|\b(my )?(task|activity|schedule|plan) (right )?now\b"
                                     r"|\b(right )?now\b.*\b(on my|in my) (schedule|plan|calendar)\b",
+                                    r"\bam i (free|busy)( right)? now\b|\bam i (free|busy) at the moment\b",
                                     r"\bippo\b|\bipo\b|இப்போ"],
                weak=[r"\bwhat\b|\bdoing\b|\bshould\b|\bplan\b|\bnow\b|\bcurrently\b"], negative=[r"\bfrom now\b"],
                priority=35),
@@ -142,6 +143,7 @@ RULES: list[IntentRule] = [
                                  r"\b(my )?next (task|activity|item|class|session|meeting|event|appointment|slot|block|one)\b"
                                  r"|\bnext (thing )?(on|in) my (schedule|plan|list|calendar)\b|\bmy next\b",
                                  r"\bupcoming (tasks?|activit\w*|schedule|events?|plans?|items?|meetings?)\b|\bwhat('s| is) upcoming\b",
+                                 r"\bwhat (should|do|can|must) i (do|work on|be doing) next\b|\bwhat('s| is) next for me\b",
                                  r"\bafter (that|this)\b|\badutha\b|\baduthu\b|அடுத்த"],
                weak=[r"\btask|activity|plan|schedule|do\b|\bnext\b|\bupcoming\b"],
                negative=[r"\bnext (week|month|year)\b"], priority=45),
@@ -186,6 +188,11 @@ RULES: list[IntentRule] = [
                                        r"|\bhow productive (was|am|have|were) i\b|\bhow did i do\b|\banaly[sz]e my\b",
                                        r"\b(review|recap) (of )?(my|the|this|today'?s|this week'?s) (day|week|month)\b"
                                        r"|\b(daily|weekly) review\b|\bhow was my (day|week|month)\b|\bhow('s| is) my week( going)?\b",
+                                       r"\b(show|view|see|check|get|give)( me)? (my|the)( (daily|weekly|monthly|today'?s|this week'?s))? "
+                                       r"(productivity|report|summary|analysis|performance|progress)\b"
+                                       # "give me the summary OF World War 2" is a general request, not a report
+                                       r"(?! (of|on|about|for|regarding)\b)"
+                                       r"|\bmy (daily|weekly|monthly) (productivity|report|summary|analysis|performance)\b",
                                        r"\bfocus (score|ratio)\b|\badherence\b|\btrends?\b|\bcompare (this|last) week\b",
                                        r"\b(wasting|wasted|waste) (my )?time\b|\btime wastage\b|\bwhere (am i|did i) (wasting|waste|lose|losing)\b"],
                negative=[r"\blearning (progress|report|summary)\b"], priority=55),

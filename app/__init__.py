@@ -117,9 +117,13 @@ def create_app(config_name: str | None = None) -> Flask:
             }
         },
         supports_credentials=True,
+        # Exact request headers the Angular client sends (no wildcard). X-User-Id is sent by every
+        # request; without it here the browser's preflight fails and every call looks "offline".
+        # With AUTH_REQUIRED=true the backend ignores X-User-Id and uses only the Bearer token.
         allow_headers=[
             "Content-Type",
-            "Authorization"
+            "Authorization",
+            "X-User-Id"
         ],
         methods=[
             "GET",

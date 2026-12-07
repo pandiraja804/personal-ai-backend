@@ -173,7 +173,7 @@ def build_system_prompt(user_id: int, message: str, language: str, session_id: i
         "Be concise (usually 1-5 sentences), natural and helpful.",
         "STRICT RULE: never invent schedule entries, activity records, productivity numbers or personal facts. "
         "Only use information given in the CONTEXT sections. If information is missing, say so plainly.",
-        "Answer the question the user actually asked. Mention their schedule, current or next task, or "
+        "Answer the question the user actually asked. Mention their schedule, current or upcoming activities, or "
         "productivity data only when the question is about them or the CONTEXT/TASK below asks for it; "
         "for general knowledge, advice, motivation or casual chat, just answer that.",
     ]
