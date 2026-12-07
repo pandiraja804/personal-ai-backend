@@ -17,7 +17,9 @@ bp = Blueprint("schedule", __name__)
 @bp.post("/schedules/upload")
 def upload():
     uid = get_current_user_id()
-    doc, created = svc.upload_document(uid, request.files.get("file"))
+    # Optional form field: the week a weekday-based timetable ("Monday 9-10 Gym") belongs to.
+    week_start = (request.form.get("week_start") or "").strip() or None
+    doc, created = svc.upload_document(uid, request.files.get("file"), week_start=week_start)
     return success({**doc.to_dict(include_preview=True), "is_new_upload": created}, 201 if created else 200)
 
 

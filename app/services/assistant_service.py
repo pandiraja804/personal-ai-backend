@@ -19,7 +19,7 @@ from .chat_service import CONFIRMATION_HOOK, HandlerResult, register_intent
 
 PENDING_TTL_MINUTES = 15
 
-_YES = re.compile(r"^\s*(yes|y|yeah|yep|ok|okay|sure|confirm(ed)?|do it|go ahead|apply|proceed|haan|ha|aama|aamaa|"
+_YES = re.compile(r"^\s*(yes|y|yeah|yep|ok|okay|sure|confirm(ed)?|do it|go ahead|apply|proceed|haan|aama|aamaa|"
                   r"ama|seri|sari|correct|yes please|ok pannu|pannu)\b[\s.!]*$", re.I)
 _NO = re.compile(r"^\s*(no|n|nope|cancel|don'?t|do not|stop|vendam|venam|illa|illai|leave it|never ?mind)\b[\s.!]*$",
                  re.I)
@@ -391,10 +391,13 @@ def _overlaps_for(user_id: int, item: ScheduleItem, new: dict) -> list[str]:
             if o.id != item.id and o.start_time < et and o.end_time > st]
 
 
-def get_pending(user_id: int) -> PendingAction | None:
-    action = db.session.scalar(select(PendingAction).where(PendingAction.user_id == user_id,
-                                                           PendingAction.status == "pending")
-                               .order_by(PendingAction.id.desc()))
+def get_pending(user_id: int, session_id: int | None = None) -> PendingAction | None:
+    """The user's open confirmation. With session_id, only one proposed in that chat session, so a
+    "yes" typed in another conversation never applies a change the user cannot see there."""
+    q = select(PendingAction).where(PendingAction.user_id == user_id, PendingAction.status == "pending")
+    if session_id is not None:
+        q = q.where(PendingAction.session_id == session_id)
+    action = db.session.scalar(q.order_by(PendingAction.id.desc()))
     if action and action.expires_at < utcnow_naive():
         action.status, action.resolved_at = "expired", utcnow_naive()
         db.session.commit()
@@ -649,7 +652,7 @@ def _confirmation_hook(user_id, session_id, message, language):
     is_yes, is_no = bool(_YES.match(message)), bool(_NO.match(message))
     if not (is_yes or is_no):
         return None
-    action = get_pending(user_id)
+    action = get_pending(user_id, session_id)
     if not action:
         return None
     try:
@@ -670,7 +673,8 @@ def _confirmation_hook(user_id, session_id, message, language):
                        f"{warn} I'll use the revised schedule from now on.")
             return HandlerResult(facts="APPLIED: " + msg, fallback_reply=msg, data={"confirmed": res})
         res = cancel_action(user_id, action.id)
-        msg = "Okay, I left your schedule unchanged."
+        msg = ("Okay, I won't forget it — your memory is kept." if action.payload.get("operation") == "forget_memory"
+               else "Okay, I left your schedule unchanged.")
         return HandlerResult(facts="The user declined. " + msg, fallback_reply=msg, data={"cancelled": res})
     except AppError as exc:
         msg = f"I couldn't apply the change: {exc.message}"

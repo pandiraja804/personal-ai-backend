@@ -1,48 +1,19 @@
-"""Step 11 – wires Module 3 (activity tracker) into the central chatbot and adds a
-"today snapshot" context provider so every reply is aware of schedule, goals and check-ins.
-(Modules 4, 5 and 6 register their own intents in their service modules.)
+"""Step 11 – wires Module 3 (activity tracker) into the central chatbot (check-ins, goals, tracker
+questions). There is deliberately no automatic "today snapshot" context: schedule answers carry their
+own verified facts, and adding today's schedule to unrelated answers made the bot mention the
+schedule in ordinary conversation. (Modules 4, 5 and 6 register their own intents in their modules.)
 """
 import logging
 import re
 from datetime import time
 
-from ..utils.datetime_utils import fmt_time_12h, now_local, today_local
+from ..utils.datetime_utils import now_local, today_local
 from ..utils.errors import AppError, ConflictError, ValidationError
 from ..utils.validators import parse_date, parse_time
 from . import activity_service, schedule_service
 from .chat_service import HandlerResult, register_intent
 
 log = logging.getLogger(__name__)
-
-
-def _today_snapshot(user_id: int, message: str, intent: str = "") -> str:
-    now = now_local()
-    d = now.date()
-    lines = []
-    items = schedule_service.items_for_date(user_id, d)
-    if items:
-        cur = [i for i in items if i.start_time <= now.time() < i.end_time]
-        nxt = [i for i in items if i.start_time > now.time()]
-        lines.append(f"Today's schedule has {len(items)} entries.")
-        if cur:
-            lines.append("Scheduled now: " + "; ".join(f"{i.activity} ({fmt_time_12h(i.start_time)}-"
-                                                       f"{fmt_time_12h(i.end_time)})" for i in cur))
-        if nxt:
-            lines.append(f"Next: {nxt[0].activity} at {fmt_time_12h(nxt[0].start_time)}")
-    else:
-        lines.append("No schedule uploaded for today.")
-    goals = activity_service.get_goals(user_id, d)
-    if goals:
-        lines.append("Today's goals: " + "; ".join(f"{g['goal']} [{g['status']}]" for g in goals))
-    pending = activity_service.pending_checkins(user_id, d)
-    if pending:
-        lines.append("Hourly check-ins awaiting a response: " + ", ".join(
-            f"{p['start_time']}-{p['end_time']}" for p in pending))
-    return "CONTEXT – today snapshot (from database):\n" + "\n".join(lines)
-
-
-# Not registered as an automatic context provider any more: schedule answers carry their own verified
-# facts, and adding today's schedule to unrelated answers was a context-injection bug.
 
 
 def _pick_slot(user_id: int, time_hint: str | None) -> time | None:
@@ -97,7 +68,8 @@ def _checkin(user_id, session_id, message, cls, language):
     return HandlerResult(facts=f"SAVED check-in: {msg} AI summary: {row.ai_description or '-'}",
                          fallback_reply=msg, data={"activity": row.to_dict()},
                          extra_instructions="Acknowledge the check-in in one or two warm sentences; if it was a "
-                                            "distraction, be kind and suggest refocusing on the next planned task.")
+                                            "distraction, be kind and non-judgemental. Do not list or mention their "
+                                            "upcoming schedule unless the user asked.")
 
 
 def _multi_hour_checkin(user_id: int, text: str, hours: int) -> HandlerResult:

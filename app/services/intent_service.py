@@ -10,7 +10,7 @@ import re
 from ..utils.date_extraction import extract_date_reference, extract_time_window, extract_times, strip_dates
 from ..utils.datetime_utils import now_local, today_local
 from ..utils.errors import AIServiceError, ValidationError
-from ..utils.validators import parse_date
+from ..utils.validators import parse_date, parse_time
 from . import ai_service, intent_rules
 
 log = logging.getLogger(__name__)
@@ -85,7 +85,10 @@ def classify(message: str, use_ai: bool = True) -> dict:
 
 
 _DAY_PLAN_INTENTS = {"TODAY_PLAN", "TOMORROW_PLAN", "CURRENT_ACTIVITY", "NEXT_ACTIVITY", "GENERAL_CHAT"}
-_PLAN_WORDS = re.compile(r"\b(plan|plans|schedule|schedules|activit\w*|tasks?|agenda|timetable|enna|what|show|list|"
+# Words that make a dated question about the user's OWN plan. Bare "what/show/list" are not enough:
+# "what happened on 15 August 1947?" is a general question, not a schedule lookup.
+_PLAN_WORDS = re.compile(r"\b(plan|plans|schedule|schedules|activit\w*|tasks?|agenda|timetable|enna|"
+                         r"what do i have|what am i doing|what('s| is) on|am i free|my (day|morning|afternoon|evening)|"
                          r"திட்டம்|என்ன)\b|திட்ட|என்ன", re.I)
 
 
@@ -156,6 +159,9 @@ def _apply_date(message: str, result: dict) -> dict:
     return result
 
 
+_TIME_KEYS = ("time", "new_time", "old_time", "start_time", "end_time", "new_start_time", "new_end_time")
+
+
 def _sanitize(data: dict) -> dict | None:
     intent = str(data.get("intent", "")).upper().strip()
     if intent not in INTENTS:
@@ -169,6 +175,14 @@ def _sanitize(data: dict) -> dict | None:
                 clean[k] = v
         elif isinstance(v, list):
             clean[k] = [str(x).strip()[:500] for x in v if str(x).strip()][:10]
+    # Never trust an AI-supplied time: an unparsable value ("25:99", "evening") is dropped, a valid
+    # one is normalised to HH:MM so handlers compare like with like.
+    for key in _TIME_KEYS:
+        if key in clean:
+            try:
+                clean[key] = parse_time(clean[key], key).strftime("%H:%M")
+            except (ValidationError, TypeError, ValueError):
+                clean.pop(key)
     try:
         conf = max(0.0, min(1.0, float(data.get("confidence", 0.5))))
     except (TypeError, ValueError):
@@ -285,6 +299,11 @@ def _keyword_classify(message: str) -> dict:
             entities["period"] = "weekly" if "week" in text else "monthly" if "month" in text else "daily"
         return {"intent": intent, "confidence": round(min(0.95, 0.4 + 0.1 * score), 2), "entities": entities,
                 "candidates": [c[0] for c in ranked[:3]]}
-    if "time" in entities and re.search(r"\b(what|enna|supposed)\b", text):
+    # "what at 1 PM?" / "what do I have at 3?" is a schedule lookup; "what happened at 9 PM in the
+    # news?" is not, so a bare "what" needs the user (I/my/me) or a schedule word next to the time.
+    if "time" in entities and (re.search(r"\b(enna|supposed)\b", text) or (
+            re.search(r"\bwhat\b", text) and (re.search(r"\b(i|my|me|scheduled|planned)\b", text)
+                                             or re.fullmatch(r"\s*what('s| is)?\s+(at|@)\s+[\d:.\sapm]+\??\s*",
+                                                             text)))):
         return {"intent": "SCHEDULE_QUERY_TIME", "confidence": 0.5, "entities": entities}
     return {"intent": "GENERAL_CHAT", "confidence": 0.4, "entities": entities}

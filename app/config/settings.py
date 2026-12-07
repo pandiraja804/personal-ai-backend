@@ -23,30 +23,22 @@ def _env(name: str, default: str | None = None) -> str | None:
 
 
 
+def _normalize_postgres_url(url: str) -> str:
+    """postgres:// (Heroku/Render style) -> postgresql+psycopg2:// ; other URLs are returned unchanged."""
+    if url.startswith("postgres://"):
+        url = "postgresql://" + url[len("postgres://"):]
+    if url.startswith("postgresql://"):
+        url = "postgresql+psycopg2://" + url[len("postgresql://"):]
+    return url
+
+
 def build_database_uri(database_name: str | None = None) -> str:
 
-    # Render: Use PostgreSQL when DATABASE_URL is configured
+    # PostgreSQL (local or Render) when DATABASE_URL is configured
     if database_name is None:
         database_url = _env("DATABASE_URL")
-
         if database_url:
-            # Normalize PostgreSQL URL
-            if database_url.startswith("postgres://"):
-                database_url = database_url.replace(
-                    "postgres://",
-                    "postgresql://",
-                    1
-                )
-
-            # Explicitly use psycopg2 driver
-            if database_url.startswith("postgresql://"):
-                database_url = database_url.replace(
-                    "postgresql://",
-                    "postgresql+psycopg2://",
-                    1
-                )
-
-            return database_url
+            return _normalize_postgres_url(database_url)
 
     # Local: Retain existing MySQL configuration
     user = quote_plus(_env("DATABASE_USER", "") or "")
@@ -75,11 +67,20 @@ class BaseConfig:
 
     SQLALCHEMY_DATABASE_URI = build_database_uri()
     SQLALCHEMY_TRACK_MODIFICATIONS = False
-    SQLALCHEMY_ENGINE_OPTIONS = {"pool_pre_ping": True, "pool_recycle": 280}
+    # hide_parameters: SQL error messages in logs never include bound values (chat text, memories...).
+    SQLALCHEMY_ENGINE_OPTIONS = {"pool_pre_ping": True, "pool_recycle": 280, "hide_parameters": True}
+
+    # Authentication: when true, every API call (except /health and /auth/login) needs a Bearer token
+    # and X-User-Id is ignored. Set AUTH_REQUIRED=false only for local tooling that predates login.
+    AUTH_REQUIRED = (_env("AUTH_REQUIRED", "true") or "true").lower() == "true"
+    AUTH_TOKEN_TTL_HOURS = float(_env("AUTH_TOKEN_TTL_HOURS", "12"))
+    LOGIN_MAX_ATTEMPTS = int(_env("LOGIN_MAX_ATTEMPTS", "5"))
+    LOGIN_LOCKOUT_MINUTES = int(_env("LOGIN_LOCKOUT_MINUTES", "15"))
 
     OPENAI_API_KEY = _env("OPENAI_API_KEY")
     OPENAI_MODEL = _env("OPENAI_MODEL", "gpt-4o-mini")
-    OPENAI_TIMEOUT_SECONDS = float(_env("OPENAI_TIMEOUT_SECONDS", "30"))
+    # Kept well under the gunicorn worker timeout (120 s): a chat turn can make two AI calls.
+    OPENAI_TIMEOUT_SECONDS = float(_env("OPENAI_TIMEOUT_SECONDS", "20"))
 
     UPLOAD_FOLDER = str((BASE_DIR / (_env("UPLOAD_FOLDER", "uploads") or "uploads")).resolve())
     MAX_CONTENT_LENGTH = int(_env("MAX_UPLOAD_MB", "10")) * 1024 * 1024
@@ -106,14 +107,29 @@ class ProductionConfig(BaseConfig):
     DEBUG = False
 
 
+def _test_database_uri() -> str:
+    """TEST_DATABASE_URL (e.g. local PostgreSQL) if set, else the MySQL settings with TEST_DATABASE_NAME.
+    DATABASE_URL is never used for tests (it may point at production); conftest also refuses any
+    database whose name does not end in _test."""
+    url = _env("TEST_DATABASE_URL")
+    if url:
+        return _normalize_postgres_url(url)
+    return build_database_uri(_env("TEST_DATABASE_NAME", "personal_ai_assistant_test"))
+
+
 class TestingConfig(BaseConfig):
     TESTING = True
     SCHEDULER_ENABLED = False
-    SQLALCHEMY_DATABASE_URI = build_database_uri(
-        _env("TEST_DATABASE_NAME", "personal_ai_assistant_test")
-    )
+    SQLALCHEMY_DATABASE_URI = _test_database_uri()
     SECRET_KEY = "test-secret-key"
     OPENAI_API_KEY = "test-key-not-used"
+    # Pinned so test results never depend on the developer's .env values.
+    TIMEZONE = "Asia/Kolkata"
+    TRACKING_START_HOUR = 9
+    TRACKING_END_HOUR = 21
+    CORS_ORIGINS = ["http://localhost:4200"]
+    # Most tests exercise endpoints via X-User-Id; the auth tests switch this on explicitly.
+    AUTH_REQUIRED = False
 
 
 CONFIG_BY_NAME = {

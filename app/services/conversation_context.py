@@ -42,7 +42,12 @@ def is_followup(message: str) -> bool:
     t = intent_rules.normalize(message)
     if _FOLLOWUP_START.match(t) or _AFTER_THAT.search(t):
         return True
-    # a bare date / period ("afternoon?", "tomorrow evening", "dec 8?")
+    return is_bare_time_reference(message)
+
+
+def is_bare_time_reference(message: str) -> bool:
+    """Only a date / period plus filler words ("afternoon?", "what about tomorrow evening", "dec 8?")."""
+    t = intent_rules.normalize(message)
     has_time_ref = bool(extract_date_reference(message, today_local()) or extract_time_window(message))
     leftover = strip_dates(t)
     w = extract_time_window(message)
@@ -60,8 +65,10 @@ def apply_followup(message: str, cls: dict, prev: dict | None) -> dict:
         return cls
     if cls.get("intent") not in SCHEDULE_INTENTS | {"GENERAL_CHAT"}:
         return cls  # e.g. "and motivate me" -> not a schedule follow-up
-    ent = cls.setdefault("entities", {})
     t = intent_rules.normalize(message)
+    if cls.get("intent") == "GENERAL_CHAT" and not (_AFTER_THAT.search(t) or is_bare_time_reference(message)):
+        return cls  # "and what about the history of Rome?" is a new general question, not a schedule follow-up
+    ent = cls.setdefault("entities", {})
 
     if _AFTER_THAT.search(t) and (prev.get("last_item") or prev.get("date")):
         li = prev.get("last_item")
@@ -123,6 +130,11 @@ def build_context(intent: str, cls: dict, data: dict | None) -> dict | None:
 
 
 _SPLIT = re.compile(r"\s*(?:,\s*)?\b(?:and then|then|and also|also)\b\s*|\s*;\s*", re.I)
+
+
+# Intents that change data. Only one change per message is carried out (each may need its own
+# confirmation, and a half-applied pair is confusing); the chat tells the user to send the rest separately.
+WRITE_INTENTS = {"SCHEDULE_ADD", "SCHEDULE_UPDATE", "SCHEDULE_DELETE", "MEMORY_FORGET", "MEMORY_SAVE"}
 
 
 def split_compound(message: str) -> list[str] | None:

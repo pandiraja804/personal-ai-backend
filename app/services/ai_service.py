@@ -23,19 +23,34 @@ class AIService:
         if api_key:
             from openai import OpenAI
 
-            self._client = OpenAI(api_key=api_key, timeout=timeout, max_retries=2)
+            # One retry at most: a chat turn may make two calls, and the whole request must finish
+            # well inside the gunicorn worker timeout.
+            self._client = OpenAI(api_key=api_key, timeout=timeout, max_retries=1)
         # Circuit breaker: after "no credits", skip OpenAI for a while so database-backed fallback
         # answers return immediately instead of waiting ~3 s per call on retried 429s.
         self._quota_blocked_until = 0.0
+        # Short breaker for timeouts / connection failures: the next call in the same request (and the
+        # next requests for a minute) use the offline fallback instead of waiting for another timeout.
+        self._outage_until = 0.0
 
     QUOTA_COOLDOWN_SECONDS = 600
+    OUTAGE_COOLDOWN_SECONDS = 60
 
     def is_available(self) -> bool:
-        return self._client is not None and not self.quota_blocked()
+        return self._client is not None and not self.quota_blocked() and not self.outage()
 
     def quota_blocked(self) -> bool:
         import time
         return time.monotonic() < self._quota_blocked_until
+
+    def outage(self) -> bool:
+        import time
+        return time.monotonic() < self._outage_until
+
+    def _trip_outage(self) -> None:
+        import time
+        self._outage_until = time.monotonic() + self.OUTAGE_COOLDOWN_SECONDS
+        log.warning("OpenAI unreachable or timing out; using offline answers for %d s", self.OUTAGE_COOLDOWN_SECONDS)
 
     def _complete(self, messages: list[dict], json_mode: bool, temperature: float, max_tokens: int) -> str:
         if not self._client:
@@ -43,6 +58,8 @@ class AIService:
         if self.quota_blocked():
             raise AIServiceError("AI service quota exhausted. Please check the OpenAI account billing.",
                                  status=503, code="AI_QUOTA_EXCEEDED")
+        if self.outage():
+            raise AIServiceError("AI service is temporarily unreachable.", status=503)
         import openai
 
         kwargs = {"model": self.model, "messages": messages, "temperature": temperature, "max_tokens": max_tokens}
@@ -64,8 +81,10 @@ class AIService:
             log.warning("OpenAI rate limit hit")
             raise AIServiceError("AI service is busy (rate limit). Please try again shortly.", status=503)
         except openai.APITimeoutError:
+            self._trip_outage()
             raise AIServiceError("AI service timed out. Please try again.", status=504)
         except openai.APIConnectionError:
+            self._trip_outage()
             raise AIServiceError("Could not reach the AI service.", status=503)
         except openai.APIError as exc:
             log.error("OpenAI API error: %s", exc.__class__.__name__)

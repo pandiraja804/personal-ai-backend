@@ -1,4 +1,4 @@
-"""Step 2-4: app startup, MySQL connection, model constraints and cascades."""
+"""Step 2-4: app startup, database connection (PostgreSQL or MySQL), model constraints and cascades."""
 from datetime import date, time
 
 import pytest
@@ -16,9 +16,10 @@ def test_app_starts_with_testing_config(app):
     assert "_test" in app.config["SQLALCHEMY_DATABASE_URI"]
 
 
-def test_mysql_connection(ctx):
+def test_database_connection(ctx):
     assert db.session.execute(text("SELECT 1")).scalar() == 1
-    assert db.session.execute(text("SELECT DATABASE()")).scalar() == "personal_ai_assistant_test"
+    current = "SELECT current_database()" if db.engine.dialect.name == "postgresql" else "SELECT DATABASE()"
+    assert db.session.execute(text(current)).scalar().endswith("_test")
 
 
 def test_health_endpoint(client):

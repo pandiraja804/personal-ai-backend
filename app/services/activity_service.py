@@ -79,9 +79,10 @@ def create_goals(user_id: int, goals, d: date | None = None, source: str = "api"
     ensure_slots(user_id, d)  # commits; must run before goals are added to the session
     created = []
     for text, priority in parsed:
+        # Case-insensitive on every database (MySQL's collation already was; PostgreSQL is not).
         dup = db.session.scalar(select(DailyGoal).where(DailyGoal.user_id == user_id, DailyGoal.goal_date == d,
-                                                        DailyGoal.goal_text == text))
-        if dup or any(c.goal_text == text for c in created):
+                                                        func.lower(DailyGoal.goal_text) == text.lower()))
+        if dup or any(c.goal_text.lower() == text.lower() for c in created):
             continue
         goal = DailyGoal(user_id=user_id, goal_date=d, goal_text=text, priority=priority, source=source)
         db.session.add(goal)

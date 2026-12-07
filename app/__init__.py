@@ -38,6 +38,12 @@ def create_app(config_name: str | None = None) -> Flask:
 
     if not app.config.get("SECRET_KEY"):
         raise RuntimeError("SECRET_KEY is not set. Add it to your .env file.")
+    startup_log = logging.getLogger(__name__)
+    if app.config.get("AUTH_REQUIRED") and len(app.config["SECRET_KEY"]) < 32 and not app.config.get("TESTING"):
+        # Login tokens are signed with SECRET_KEY: a short key makes them guessable.
+        startup_log.warning("SECRET_KEY is shorter than 32 characters; use a long random value in production.")
+    if app.config.get("DEBUG") and os.getenv("RENDER"):
+        startup_log.warning("DEBUG is on in a Render deployment; set FLASK_ENV=production.")
 
     os.makedirs(app.config["UPLOAD_FOLDER"], exist_ok=True)
 
@@ -61,6 +67,10 @@ def create_app(config_name: str | None = None) -> Flask:
 
     register_blueprints(app)
     register_error_handlers(app)
+
+    from .commands import register_commands
+
+    register_commands(app)
 
     if app.config.get("SCHEDULER_ENABLED") and not app.config.get("TESTING"):
         from .services.scheduler_service import start_scheduler

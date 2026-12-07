@@ -34,6 +34,15 @@ def describe_db_error(exc: Exception) -> str:
     return f"{exc.__class__.__name__}/{orig.__class__.__name__}{target}: {detail}"
 
 
+def is_missing_table(exc: Exception) -> bool:
+    """True when the driver says a table does not exist (PostgreSQL 42P01, MySQL 1146)."""
+    orig = getattr(exc, "orig", None)
+    if getattr(orig, "pgcode", None) == "42P01":
+        return True
+    args = getattr(orig, "args", None) or ()
+    return bool(args) and args[0] == 1146
+
+
 class AppError(Exception):
     status = 400
     code = "BAD_REQUEST"
@@ -78,7 +87,35 @@ def register_error_handlers(app: Flask) -> None:
         code = (exc.name or "HTTP_ERROR").upper().replace(" ", "_")
         return error(exc.description or exc.name, exc.code or 500, code)
 
-    from sqlalchemy.exc import InterfaceError, OperationalError
+    from sqlalchemy.exc import IntegrityError, InterfaceError, OperationalError, ProgrammingError
+
+    @app.errorhandler(IntegrityError)
+    def _integrity_error(exc):
+        # A unique/foreign-key/check constraint rejected the write (e.g. a duplicate entry or a
+        # concurrent double submit). This is a client-visible conflict, not a server crash.
+        from ..extensions import db
+
+        try:
+            db.session.rollback()
+        except Exception:  # pragma: no cover
+            pass
+        log.warning("Integrity conflict: %s", describe_db_error(exc))
+        return error("This change conflicts with an existing record.", 409, "CONFLICT")
+
+    @app.errorhandler(ProgrammingError)
+    def _programming_error(exc):
+        from ..extensions import db
+
+        try:
+            db.session.rollback()
+        except Exception:  # pragma: no cover
+            pass
+        if is_missing_table(exc):
+            log.error("Database schema missing (run `flask db upgrade`): %s", describe_db_error(exc))
+            return error("The database schema is not set up yet. Please try again later.", 503,
+                         "DB_SCHEMA_MISSING")
+        log.error("Database programming error: %s", describe_db_error(exc))
+        return error("An unexpected error occurred.", 500, "INTERNAL_ERROR")
 
     @app.errorhandler(OperationalError)
     @app.errorhandler(InterfaceError)

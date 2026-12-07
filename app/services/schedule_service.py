@@ -21,8 +21,11 @@ EDITABLE_FIELDS = ("schedule_date", "start_time", "end_time", "activity", "notes
 
 # ---------------------------------------------------------------- upload lifecycle
 
-def upload_document(user_id: int, file) -> tuple[UploadedDocument, bool]:
-    """Returns (document, created). Duplicate (same file hash) is rejected if already approved."""
+def upload_document(user_id: int, file, week_start: str | None = None) -> tuple[UploadedDocument, bool]:
+    """Returns (document, created). Duplicate (same file hash) is rejected if already approved.
+    week_start (optional) is the week a weekday-based timetable ("Monday 9-10 Gym") is placed on."""
+    if week_start:
+        parse_date(week_start, "week_start")  # 422 before anything is stored
     info = document_service.validate_and_store(file)
     existing = db.session.scalar(select(UploadedDocument).where(
         UploadedDocument.user_id == user_id, UploadedDocument.file_hash == info["hash"]))
@@ -46,7 +49,7 @@ def upload_document(user_id: int, file) -> tuple[UploadedDocument, bool]:
             raise ConflictError("This document is already being processed.")
         document_service.write_file(info["path"], info["content"])
     try:
-        preview = document_service.extract_schedule(info["ext"], info["content"])
+        preview = document_service.extract_schedule(info["ext"], info["content"], week_start=week_start)
         doc.extracted_data = preview
         doc.extraction_method = preview["method"]
         doc.status = "extracted" if preview["entries"] else "failed"
@@ -152,7 +155,9 @@ def _find_identical_item(user_id, d, st, et, activity, exclude_plan_id: int | No
     `exclude_plan_id` keeps a plan being imported from ever matching against itself."""
     q = (select(ScheduleItem.id, SchedulePlan.id, SchedulePlan.title).join(SchedulePlan)
          .where(ScheduleItem.user_id == user_id, ScheduleItem.schedule_date == d, ScheduleItem.start_time == st,
-                ScheduleItem.end_time == et, ScheduleItem.activity == activity, ScheduleItem.status != "cancelled",
+                # lower(): case-insensitive like MySQL's default collation, also on PostgreSQL
+                ScheduleItem.end_time == et, func.lower(ScheduleItem.activity) == activity.lower(),
+                ScheduleItem.status != "cancelled",
                 SchedulePlan.is_active.is_(True)))
     if exclude_plan_id is not None:
         q = q.where(SchedulePlan.id != exclude_plan_id)
@@ -186,8 +191,12 @@ def set_plan_active(user_id: int, plan_id: int, active: bool) -> SchedulePlan:
 
 def _manual_plan(user_id: int, d: date) -> SchedulePlan:
     title = f"Manual entries {d:%Y-%m}"
+    # Only an ACTIVE manual plan: items added to a plan the user deactivated would be invisible.
+    # (The deactivated plan and its items are left untouched; a fresh plan is started.)
     plan = db.session.scalar(select(SchedulePlan).where(SchedulePlan.user_id == user_id,
-                                                        SchedulePlan.source == "manual", SchedulePlan.title == title))
+                                                        SchedulePlan.source == "manual", SchedulePlan.title == title,
+                                                        SchedulePlan.is_active.is_(True))
+                             .order_by(SchedulePlan.id.desc()).limit(1))
     if not plan:
         start = d.replace(day=1)
         end = (start.replace(day=28) + timedelta(days=4)).replace(day=1) - timedelta(days=1)

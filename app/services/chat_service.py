@@ -19,7 +19,7 @@ from sqlalchemy import func, select
 
 from ..extensions import db
 from ..models import ChatMessage, ChatSession
-from ..utils.datetime_utils import now_local, utcnow_naive
+from ..utils.datetime_utils import now_local, utc_naive_to_local, utcnow_naive
 from ..utils.errors import AIServiceError, NotFoundError, ValidationError
 from ..utils.language import LANGUAGE_INSTRUCTIONS, detect_language
 from ..utils.validators import like_pattern
@@ -158,7 +158,9 @@ def relevant_past_messages(user_id: int, session_id: int, message: str) -> list[
         if overlap:
             scored.append((overlap, m.id, m))
     scored.sort(key=lambda x: (-x[0], -x[1]))
-    return [f"[{m.created_at:%Y-%m-%d}] user said: {m.content[:300]}" for _, _, m in scored[:RELEVANT_SNIPPETS]]
+    # created_at is stored in UTC; label with the user's local (IST) date, which is what "yesterday" means to them.
+    return [f"[{utc_naive_to_local(m.created_at):%Y-%m-%d}] user said: {m.content[:300]}"
+            for _, _, m in scored[:RELEVANT_SNIPPETS]]
 
 
 def build_system_prompt(user_id: int, message: str, language: str, session_id: int,
@@ -171,6 +173,9 @@ def build_system_prompt(user_id: int, message: str, language: str, session_id: i
         "Be concise (usually 1-5 sentences), natural and helpful.",
         "STRICT RULE: never invent schedule entries, activity records, productivity numbers or personal facts. "
         "Only use information given in the CONTEXT sections. If information is missing, say so plainly.",
+        "Answer the question the user actually asked. Mention their schedule, current or next task, or "
+        "productivity data only when the question is about them or the CONTEXT/TASK below asks for it; "
+        "for general knowledge, advice, motivation or casual chat, just answer that.",
     ]
     for provider, intents in CONTEXT_PROVIDERS:
         if intent not in intents:
@@ -241,10 +246,11 @@ def handle_message(user_id: int, message, session_id: int | None = None) -> dict
     if result is None:
         parts = conversation_context.split_compound(message)
         if parts:  # "tell me a joke, then what is next?" -> answer each part with its own handler
-            classification, result = _handle_compound(user_id, session.id, parts, language)
+            classification, result = _handle_compound(user_id, session.id, parts, language, user_msg.id)
         else:
             classification = intent_service.classify(message)
             classification = conversation_context.apply_followup(message, classification, prev_context)
+            classification["message_id"] = user_msg.id  # lets recall handlers skip the message being answered
             handler = INTENT_HANDLERS.get(classification["intent"], INTENT_HANDLERS["GENERAL_CHAT"])
             result = handler(user_id, session.id, message, classification, language)
 
@@ -261,7 +267,8 @@ def handle_message(user_id: int, message, session_id: int | None = None) -> dict
     else:
         system = build_system_prompt(user_id, message, language, session.id, classification["intent"])
         if result.facts:
-            system += "\n\nCONTEXT – verified facts from the database (use these exactly):\n" + result.facts
+            system += ("\n\nCONTEXT – verified facts from the database (use these exactly; "
+                       "include only the ones that answer the question):\n" + result.facts)
         if result.extra_instructions:
             system += "\n\nTASK: " + result.extra_instructions
         history = recent_history(session.id, exclude_id=user_msg.id)
@@ -314,12 +321,25 @@ def handle_message(user_id: int, message, session_id: int | None = None) -> dict
     }
 
 
-def _handle_compound(user_id: int, session_id: int, parts: list[str], language: str) -> tuple[dict, HandlerResult]:
-    """Answer each part of a two-part message deterministically and join the answers."""
+def _handle_compound(user_id: int, session_id: int, parts: list[str], language: str,
+                     message_id: int | None = None) -> tuple[dict, HandlerResult]:
+    """Answer each part of a two-part message deterministically and join the answers.
+    At most one data change is carried out; a second change is not applied and the user is asked to
+    send it on its own (so each change gets its own confirmation)."""
     replies, datas, intents = [], [], []
+    wrote = False
     for part in parts:
         cls = intent_service.apply_date_reference(part, intent_service.keyword_classify(part))
         cls["source"] = "keyword"
+        cls["message_id"] = message_id
+        if cls["intent"] in conversation_context.WRITE_INTENTS:
+            if wrote:
+                replies.append(f"I haven't done \"{part}\" yet: please send it as a separate message so I can "
+                               "handle one change at a time.")
+                datas.append({"intent": cls["intent"], "message": part, "data": None, "skipped": True})
+                intents.append(cls["intent"])
+                continue
+            wrote = True
         handler = INTENT_HANDLERS.get(cls["intent"], INTENT_HANDLERS["GENERAL_CHAT"])
         r = handler(user_id, session_id, part, cls, language)
         replies.append(r.direct_reply or r.fallback_reply or r.facts or "")

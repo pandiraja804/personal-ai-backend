@@ -135,8 +135,7 @@ def test_scheduler_endpoints(client, app, setup_user):
 
 
 def test_apscheduler_jobs_configured_in_ist(app, monkeypatch):
-    """Start the real BackgroundScheduler (lock mocked) and check cron triggers."""
-    monkeypatch.setattr(scheduler_service, "_acquire_lock", lambda a: True)
+    """Start the real BackgroundScheduler and check cron triggers (no lock at startup any more)."""
     monkeypatch.setattr(scheduler_service, "_should_skip", lambda: None)
     monkeypatch.setattr(scheduler_service, "_scheduler", None)
     sched = scheduler_service.start_scheduler(app)
@@ -154,15 +153,41 @@ def test_apscheduler_jobs_configured_in_ist(app, monkeypatch):
         monkeypatch.setattr(scheduler_service, "_scheduler", None)
 
 
-def test_mysql_advisory_lock_single_holder(app):
+def test_run_lock_single_holder_and_released(app):
+    """Per-run advisory lock (PostgreSQL pg_try_advisory_lock / MySQL GET_LOCK): one holder at a time,
+    released after the run so the next trigger (in any process) can take it."""
     with app.app_context():
-        c1 = db.engine.connect()
-        c2 = db.engine.connect()
-        try:
-            from sqlalchemy import text
-            assert c1.execute(text("SELECT GET_LOCK('pai_test_lock', 0)")).scalar() == 1
-            assert c2.execute(text("SELECT GET_LOCK('pai_test_lock', 0)")).scalar() == 0
-        finally:
-            c1.execute(text("SELECT RELEASE_LOCK('pai_test_lock')"))
-            c1.close()
-            c2.close()
+        with scheduler_service.run_lock() as first:
+            assert first is True
+            with scheduler_service.run_lock() as second:  # a second connection = another process
+                assert second is False
+        with scheduler_service.run_lock() as again:
+            assert again is True
+
+
+def test_job_skips_when_another_process_holds_the_lock(app, monkeypatch):
+    calls = []
+    monkeypatch.setattr(scheduler_service, "reconcile", lambda *a, **k: calls.append(1) or {})
+    with app.app_context():
+        with scheduler_service.run_lock() as held:
+            assert held
+            scheduler_service._job(app, "hourly_checkin")
+        assert calls == []
+        scheduler_service._job(app, "hourly_checkin")
+        assert calls == [1]
+
+
+def test_manual_run_only_processes_the_caller(client, app, setup_user, monkeypatch):
+    from app.models import User
+
+    with app.app_context():
+        db.session.add(User(name="Other user"))
+        db.session.commit()
+    seen = []
+    monkeypatch.setattr(scheduler_service, "process_day", lambda uid, d, now: seen.append(uid) or {})
+    assert client.post("/api/v1/scheduler/run").status_code == 200
+    assert set(seen) == {1}  # yesterday + today for the caller only
+    seen.clear()
+    with app.app_context():
+        scheduler_service.reconcile()  # the scheduled pass still covers every active user
+    assert set(seen) == {1, 2}

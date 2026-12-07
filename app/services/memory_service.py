@@ -168,15 +168,29 @@ def delete_memory(user_id: int, memory_id: int) -> None:
 
 # ---------------------------------------------------------------- retrieval for the chatbot
 
+# Question words must not count as "relevance" ("what do you know about my ..." matched every memory
+# that happened to contain "about" or "you").
+_MEMORY_STOPWORDS = {
+    "the", "and", "for", "you", "your", "are", "was", "were", "what", "when", "where", "which", "who", "why", "how",
+    "did", "does", "have", "has", "had", "can", "could", "should", "would", "will", "about", "tell", "told", "said",
+    "say", "ask", "asked", "this", "that", "these", "those", "with", "from", "into", "out", "not", "any", "all",
+    "but", "get", "got", "please", "remember", "know", "me", "my", "mine", "our", "its", "it's", "him", "her",
+    "they", "them", "there", "here", "some", "just", "also", "very", "really", "today", "yesterday", "tomorrow",
+}
+
+
+def _content_words(text: str) -> set[str]:
+    return {w for w in re.findall(r"\w{3,}", (text or "").lower()) if w not in _MEMORY_STOPWORDS}
+
+
 def relevant_memories(user_id: int, message: str, limit: int = MAX_MEMORIES_IN_CONTEXT,
                       include_important: bool = True) -> list[PersonalMemory]:
     rows = db.session.scalars(select(PersonalMemory).where(PersonalMemory.user_id == user_id,
                                                            PersonalMemory.is_active.is_(True))).all()
-    words = set(re.findall(r"\w{3,}", (message or "").lower()))
+    words = _content_words(message)
     scored = []
     for m in rows:
-        text = f"{m.title} {m.content} {' '.join(m.tags or [])} {m.category}".lower()
-        overlap = len(words & set(re.findall(r"\w{3,}", text)))
+        overlap = len(words & _content_words(f"{m.title} {m.content} {' '.join(m.tags or [])} {m.category}"))
         score = overlap * 2 + m.importance
         if overlap or (include_important and m.importance >= 4):
             scored.append((score, m.id, m))
@@ -217,8 +231,14 @@ register_context_provider(_profile_context, {"GENERAL_CHAT", "PERSONAL_MEMORY_QU
 
 # ---------------------------------------------------------------- chat intents
 
+_RECALL_TOPIC = re.compile(r"what did i (?:tell|say to|say|ask|mention to|mention)(?: you)?\s+(?:about|regarding|on)\s+(.+)",
+                           re.I)
+
+
 def _chat_recall(user_id: int, message: str, cls) -> HandlerResult:
-    """'What did I tell you yesterday?' -> the user's own chat messages on that date (this user only)."""
+    """'What did I tell you yesterday?' -> the user's own chat messages on that date (this user only).
+    'What did I tell you about my exam?' -> the user's earlier messages that mention the topic.
+    The message being answered right now is never part of the answer."""
     from datetime import datetime as _dt, time as _time, timedelta as _td
     from zoneinfo import ZoneInfo
 
@@ -227,13 +247,29 @@ def _chat_recall(user_id: int, message: str, cls) -> HandlerResult:
     from ..utils.validators import parse_date
 
     ent = cls.get("entities", {})
+    current_id = cls.get("message_id")
+    base = [ChatMessage.user_id == user_id, ChatMessage.role == "user"]
+    if current_id:
+        base.append(ChatMessage.id < current_id)
+    topic_m = _RECALL_TOPIC.search(message)
+    topic_words = _content_words(re.sub(r"(?i)\b(yesterday|today|last week|on .+)$", "", topic_m.group(1))) if topic_m else set()
+    if topic_words and not ent.get("date"):
+        topic = topic_m.group(1).strip(" ?.!")
+        rows = db.session.scalars(select(ChatMessage).where(*base).order_by(ChatMessage.id.desc()).limit(500)).all()
+        hits = [m for m in rows if topic_words & _content_words(m.content)
+                and not re.search(r"(?i)what did i (tell|say|ask|mention)", m.content)][:10]
+        if not hits:
+            msg = f"I couldn't find anything you told me about {topic}."
+        else:
+            msg = f"Here's what you told me about {topic}:\n" + "\n".join(
+                f"• {m.content[:200]}" for m in reversed(hits))
+        return HandlerResult(facts=msg, fallback_reply=msg, data={"topic": topic, "messages": len(hits)})
     d = parse_date(ent["date"]) if ent.get("date") else today_local() - _td(days=1)
     tz = get_tz()
     start = _dt.combine(d, _time.min, tzinfo=tz).astimezone(ZoneInfo("UTC")).replace(tzinfo=None)
     end = start + _td(days=1)
     rows = db.session.scalars(select(ChatMessage).where(
-        ChatMessage.user_id == user_id, ChatMessage.role == "user",
-        ChatMessage.created_at >= start, ChatMessage.created_at < end).order_by(ChatMessage.id)).all()
+        *base, ChatMessage.created_at >= start, ChatMessage.created_at < end).order_by(ChatMessage.id)).all()
     label = "yesterday" if d == today_local() - _td(days=1) else f"on {d:%A, %d %b %Y}"
     if not rows:
         msg = f"I don't have any messages from you {label}."
@@ -245,7 +281,7 @@ def _chat_recall(user_id: int, message: str, cls) -> HandlerResult:
 @register_intent("PERSONAL_MEMORY_QUERY")
 def _memory_query(user_id, session_id, message, cls, language):
     q = message.lower()
-    if re.search(r"what did i (tell|say|ask)", q):
+    if re.search(r"what did i (tell|say|ask|mention)", q):
         return _chat_recall(user_id, message, cls)
     m = re.search(r"remember my (learning goals?|goals?|preferences?|skills?|interests?|career)", q)
     if m:  # only the requested kind of memory

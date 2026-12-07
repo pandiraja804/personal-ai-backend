@@ -1,0 +1,35 @@
+# Render Blueprint for the backend (documents the service settings in the repo).
+# An existing dashboard-created service does not read this file automatically: either create a
+# Blueprint from it, or copy the build/start commands and env var names into the service settings.
+services:
+  - type: web
+    name: personal-ai-backend-2
+    runtime: python
+    buildCommand: pip install -r requirements.txt
+    # 1) apply Alembic migrations (additive, idempotent; the scheduler skips itself for CLI commands)
+    # 2) serve the app factory. `gunicorn app:app` does NOT work: the `app/` package shadows app.py.
+    #    gunicorn binds 0.0.0.0:$PORT automatically. The timeout leaves room for two OpenAI calls.
+    startCommand: >-
+      flask --app app db upgrade &&
+      gunicorn "app:create_app()" --workers 1 --threads 4 --timeout 120
+    healthCheckPath: /api/v1/health
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.13.1"
+      - key: FLASK_ENV
+        value: production
+      - key: AUTH_REQUIRED
+        value: "true"
+      - key: SCHEDULER_ENABLED
+        value: "true"
+      - key: TIMEZONE
+        value: Asia/Kolkata
+      # Secrets / per-environment values: set in the Render dashboard, never in this file.
+      - key: DATABASE_URL          # Render PostgreSQL *Internal* Database URL
+        sync: false
+      - key: SECRET_KEY            # long random value (>= 32 chars); signs login tokens
+        sync: false
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: CORS_ORIGINS          # e.g. http://localhost:4200,https://your-frontend.example.com
+        sync: false

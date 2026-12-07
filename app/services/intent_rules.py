@@ -72,7 +72,10 @@ RULES: list[IntentRule] = [
                                  r"\btell me about (myself|me)\b|\bwhat do i do\b|\babout my profile\b|\bmy profile\b",
                                  r"\bmy (current )?(profession|job|occupation|role|career|designation|skills?|interests?)\b",
                                  r"\b(enna|ennai|ennoda) pa?thi sollu\b|என்னைப் பற்றி"],
-               negative=[r"\b(change|update|edit) my (name|profile)\b"], priority=90),
+               negative=[r"\b(change|update|edit) my (name|profile)\b",
+                         # advice about their career/skills is a general question, not a profile lookup
+                         r"\b(plan|improve|grow|build|advance|switch|choose|develop) (for )?my\b"
+                         r"|\b(advice|tips|suggest\w*|recommend\w*|guidance|ideas?) (for|on|about) my\b"], priority=90),
     IntentRule("PERSONAL_MEMORY_QUERY",
                [r"\bwhat do you (know|remember) about me\b|\bwhat do you remember\b|\bmy memories\b|\babout me\b",
                 r"\bdo you remember (my|that|what|when)\b|\bwhat did i tell you\b|\bremember my (learning )?goals?\b"],
@@ -86,7 +89,8 @@ RULES: list[IntentRule] = [
     # ---- conversation
     IntentRule("SMALL_TALK", [r"\bhow are (you|u)\b|\bhow('s| is) it going\b|\bhow do you do\b|\bwhat'?s up\b",
                               r"\bwhat can you do\b|\bwhat do you do\b|\bwho are you\b|\bwhat are you\b|\bhelp me\??$",
-                              r"\b(tell me )?(a )?joke\b|\bsomething (funny|interesting)\b|\bfun fact\b|\bmake me (laugh|smile)\b",
+                              r"\b(tell me )?(a )?joke\b(?!s? (about|on)\b)|\bsomething (funny|interesting)\b(?! (about|on|regarding|related)\b)"
+                              r"|\bfun fact\b(?!s? (about|on)\b)|\bmake me (laugh|smile)\b",
                               r"\blet'?s (talk|chat)\b|\btalk to me\b|\bthank(s| you)\b|\bbye\b|\bgood night\b",
                               r"\bhow (is|was) my day( going)?\b|\bhow'?s my day\b",
                               r"\b(epdi|eppadi) (irukk?a|irukeenga|iruka)\b|\bnalla irukk?iya\b|எப்படி இருக்க"],
@@ -115,7 +119,8 @@ RULES: list[IntentRule] = [
                               r"\b(getting|get|am|i'm) (so |very )?distracted\b|\bkeep (checking|looking at) (my )?phone\b",
                               r"\bfocus (tips?|mode|help|challenge|session|techniques?)\b|\bpomodoro\b",
                               r"\bstart (a )?\d+.?min(ute)?s? (focus|session|timer)\b|\bimprove (my )?(focus|concentration)\b",
-                              r"\bconcentrat\w*\b|\bkavanam\b|கவனம்"],
+                              r"\bconcentrat\w*\b|\bkavanam\b|கவனம்",
+                              r"\bhow (can|do|should) i (be|become|get|stay) (more )?productive\b|\bproductivity (tips?|advice|hacks?)\b"],
                negative=[r"\b(last|past) hour\b", r"\bwas distracted (by|for)\b"], priority=60),
 
     # ---- schedule (read)
@@ -125,18 +130,39 @@ RULES: list[IntentRule] = [
                              r"\bwhen can i (study|work|exercise|learn|read|go|do|fit|schedule)\b",
                              r"\bcan i (schedule|add|fit|book|plan|do|have)\b.*\b(at|from|between)\b\s*\d",
                              r"\booyvu\b"], priority=65),
-    IntentRule("CURRENT_ACTIVITY", [r"\b(right )?now\b|\bcurrently\b|\bippo\b|\bipo\b|இப்போ"],
-               weak=[r"\bwhat\b|\bdoing\b|\bshould\b|\bplan\b"], negative=[r"\bfrom now\b"], priority=35),
-    IntentRule("NEXT_ACTIVITY", [r"\bnext\b|\bupcoming\b|\bafter (that|this)\b|\badutha\b|\baduthu\b|அடுத்த"],
-               weak=[r"\btask|activity|plan|schedule|do\b"], negative=[r"\bnext (week|month|year)\b"], priority=45),
-    IntentRule("WEEK_PLAN", [r"\bthis week\b|\bweek'?s? plan\b|\bweekly (schedule|plan)\b|\bplan for the week\b|\bindha vaaram\b"],
-               negative=[r"\bproductiv|\bcompare\b|\breport\b"], priority=40),
-    IntentRule("TOMORROW_PLAN", [r"\btomorrow\b|\bnaalaiku\b|\bnalaiku\b|\bnaalai\b|நாளை"],
-               weak=[r"\bplan|schedule|activit|doing\b"], priority=30),
-    IntentRule("TODAY_PLAN", [r"\bplan\b|\bplans\b|\bschedule\b|\bagenda\b|\btimetable\b|\bactivities\b",
-                              r"\bwhat am i doing\b|\bwhat('s| is) on my (plate|calendar|day)\b",
-                              r"\btoday\b|\binniki\b|\binnaiku\b|\bindraiku\b|\binniku\b|இன்று"],
-               priority=20),
+    IntentRule("CURRENT_ACTIVITY", [r"\b(what('s| is)|what am i) (my )?(current|scheduled) (task|activity|plan|schedule)\b"
+                                    r"|\bcurrent (task|activity|schedule|slot)\b|\bwhat am i (supposed|meant) to (be )?(do|doing)\b",
+                                    r"\bwhat (should|must|do) i (be )?(do|doing|work on|working on)( right)? now\b"
+                                    r"|\bwhat am i doing( right)? now\b|\b(my )?(task|activity|schedule|plan) (right )?now\b"
+                                    r"|\b(right )?now\b.*\b(on my|in my) (schedule|plan|calendar)\b",
+                                    r"\bippo\b|\bipo\b|இப்போ"],
+               weak=[r"\bwhat\b|\bdoing\b|\bshould\b|\bplan\b|\bnow\b|\bcurrently\b"], negative=[r"\bfrom now\b"],
+               priority=35),
+    IntentRule("NEXT_ACTIVITY", [r"\bwhat('s| is)?( my)? next\b\s*[?.!]*$|\bwhat (comes|is coming) next\b",
+                                 r"\b(my )?next (task|activity|item|class|session|meeting|event|appointment|slot|block|one)\b"
+                                 r"|\bnext (thing )?(on|in) my (schedule|plan|list|calendar)\b|\bmy next\b",
+                                 r"\bupcoming (tasks?|activit\w*|schedule|events?|plans?|items?|meetings?)\b|\bwhat('s| is) upcoming\b",
+                                 r"\bafter (that|this)\b|\badutha\b|\baduthu\b|அடுத்த"],
+               weak=[r"\btask|activity|plan|schedule|do\b|\bnext\b|\bupcoming\b"],
+               negative=[r"\bnext (week|month|year)\b"], priority=45),
+    IntentRule("WEEK_PLAN", [r"\b(my|this week'?s|the week'?s) (weekly )?(plan|plans|schedule|agenda)\b.*\bweek\b"
+                             r"|\bweek'?s? (plan|schedule|agenda)\b|\bweekly (schedule|plan)\b|\bplan for (the|this) week\b",
+                             r"\b(schedule|plan|plans|agenda|tasks|activities) (for )?this week\b"
+                             r"|\bwhat (do i have|am i doing|is on)( on)?( for)? this week\b|\bindha vaaram\b"],
+               negative=[r"\bproductiv|\bcompare\b|\breport\b|\breview\b"], priority=40),
+    IntentRule("TOMORROW_PLAN", [r"\btomorrow'?s? (plan|plans|schedule|agenda|timetable|tasks|activities)\b"
+                                 r"|\b(plan|plans|schedule|agenda|timetable|tasks|activities) (for )?tomorrow\b",
+                                 r"\bwhat (do i have|am i doing|should i do|is on|'s on|is my plan|'s my plan)\b.*\btomorrow\b"
+                                 r"|\bmy (plan|schedule|day) tomorrow\b|^tomorrow\W*$",
+                                 r"\bnaalaiku\b|\bnalaiku\b|\bnaalai\b|நாளை"],
+               weak=[r"\bplan|schedule|activit|doing\b|\btomorrow\b"], priority=30),
+    IntentRule("TODAY_PLAN", [r"\b(my|today'?s|the day'?s) (plan|plans|schedule|agenda|timetable|activities|tasks)\b"
+                              r"|\b(plan|plans|schedule|agenda|timetable|activities|tasks) (for )?(today|tonight)\b",
+                              r"\bwhat am i doing\b|\bwhat do i have\b|\bwhat('s| is) on my (plate|calendar|day|schedule|agenda)\b",
+                              r"\b(show|list|give|tell)( me)?( my| the)? (plan|plans|schedule|agenda|timetable|tasks)\b"
+                              r"|^(today|plan|plans|schedule|agenda|timetable)\W*$",
+                              r"\binniki\b|\binnaiku\b|\bindraiku\b|\binniku\b|இன்று"],
+               weak=[r"\bplan\b|\bschedule\b|\btoday\b|\bactivities\b"], priority=20),
 
     # ---- tracker / goals / productivity / learning
     IntentRule("TRACKER_QUERY", [r"\bwhat (did|have) i (complete|completed|finish|finished|do|done|accomplish|achieve)\w*\b",
@@ -155,7 +181,11 @@ RULES: list[IntentRule] = [
                                r"\b(add|set|new|create) (a )?goal\b|\bpending goals?\b|\bgoal (status|progress)\b",
                                r"\bdid i (complete|finish|achieve|meet) my goals?\b|\bmark .*goal.* (done|complete|completed|achieved)\b"],
                negative=[r"\bremember my (learning )?goals?\b"], priority=80),
-    IntentRule("PRODUCTIVITY_REPORT", [r"\breport\b|\bproductiv\w*|\banalysis\b|\banaly[sz]e\b|\bhow did i do\b|\bsummary\b",
+    IntentRule("PRODUCTIVITY_REPORT", [r"\bmy (productivity|report|summary|analysis|performance|progress report)\b"
+                                       r"|\b(productivity|daily|weekly|monthly|day'?s|week'?s|month'?s) (report|summary|analysis|score|review)\b"
+                                       r"|\bhow productive (was|am|have|were) i\b|\bhow did i do\b|\banaly[sz]e my\b",
+                                       r"\b(review|recap) (of )?(my|the|this|today'?s|this week'?s) (day|week|month)\b"
+                                       r"|\b(daily|weekly) review\b|\bhow was my (day|week|month)\b|\bhow('s| is) my week( going)?\b",
                                        r"\bfocus (score|ratio)\b|\badherence\b|\btrends?\b|\bcompare (this|last) week\b",
                                        r"\b(wasting|wasted|waste) (my )?time\b|\btime wastage\b|\bwhere (am i|did i) (wasting|waste|lose|losing)\b"],
                negative=[r"\blearning (progress|report|summary)\b"], priority=55),
@@ -172,7 +202,13 @@ RULES: list[IntentRule] = [
                                 r"^(please )?schedule (a|an|my)\b|\b(add pannu|serthu|sethu)\b|சேர்"],
                negative=[r"\bgoal\b", r"\bmemory\b"], priority=82),
     IntentRule("SCHEDULE_UPDATE", [r"\b(change|move|reschedule|shift|postpone|prepone|cancel|maathu|mathu|maathunga)\b"],
-               negative=[r"\b(change|update) my (name|profile|settings|language|theme)\b", r"^how (do|can) i\b"], priority=80),
+               negative=[r"\b(change|update) my (name|profile|settings|language|theme)\b", r"^how (do|can) i\b",
+                         # noun / figurative uses ("climate change", "move on") and essay/explain requests
+                         r"\bclimate change\b|\bchange (management|of heart)\b|\bmove on\b|\bcancel culture\b"
+                         r"|\bparadigm shift\b|\bshift (key|work|in)\b",
+                         r"^(write|explain|describe|define|summari[sz]e|what is|what are|what was|why|tell me about"
+                         r"|how to)\b"],
+               priority=80),
     IntentRule("ACTIVITY_COMPLETE", [r"\bmark(ed)?\b.*\b(as )?(done|complete|completed|finished)\b|\b(completed|finished)\b",
                                      r"\bdone with\b|\b(is|are) (done|completed|finished)\b",
                                      r"\b(mudichiten|mudichitten|mudinjathu)\b|முடித்துவிட்டேன்|முடிந்தது"],

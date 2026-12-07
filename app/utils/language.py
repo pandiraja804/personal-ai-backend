@@ -10,7 +10,10 @@ _TANGLISH_WORDS = {
     "mudinjathu", "mudichiten", "padichen", "saapten", "saptiya", "thoongunen", "vela", "velai", "kathukitten",
     "maathu", "mathu", "maathunga", "aama", "aamaa", "ama", "vaanga", "poitu", "sapadu", "saapadu", "vanakkam", "vannakam", "peyar",
 }
-_STRONG = {w for w in _TANGLISH_WORDS if len(w) >= 4}
+# Short particles that are also common English/other words ("LA", "ah", "pa", "NaN", "IPO", "AMA",
+# "sari"): they support a Tanglish reading but never decide it on their own.
+_AMBIGUOUS = {"la", "da", "pa", "ah", "ku", "nan", "ama", "ipo", "sari"}
+_STRONG = {w for w in _TANGLISH_WORDS if len(w) >= 4} - _AMBIGUOUS
 
 
 def detect_language(text: str) -> str:
@@ -22,7 +25,8 @@ def detect_language(text: str) -> str:
     words = re.findall(r"[a-zA-Z]+", text.lower())
     strong = sum(1 for w in words if w in _STRONG)
     weak = sum(1 for w in words if w in _TANGLISH_WORDS)
-    if strong >= 1 or weak >= 2:
+    clear_weak = sum(1 for w in words if w in _TANGLISH_WORDS and w not in _AMBIGUOUS)
+    if strong >= 1 or (weak >= 2 and clear_weak >= 1):
         return "tanglish"
     return "en"
 

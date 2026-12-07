@@ -38,7 +38,16 @@ def today_local() -> date:
 
 
 def utcnow_naive() -> datetime:
+    # Follows the frozen test clock too, so stored created_at values agree with now_local() in tests
+    # (otherwise date-window queries depend on the real date the suite runs on).
+    if _frozen_now is not None:
+        return _frozen_now.astimezone(timezone.utc).replace(tzinfo=None)
     return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def utc_naive_to_local(value: datetime) -> datetime:
+    """A stored UTC-naive audit timestamp (created_at, ...) as a local wall-clock datetime."""
+    return value.replace(tzinfo=timezone.utc).astimezone(get_tz())
 
 
 def combine_local(d: date, t: time) -> datetime:

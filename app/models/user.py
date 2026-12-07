@@ -16,6 +16,10 @@ class User(TimestampMixin, db.Model):
     preferred_language: Mapped[str] = mapped_column(String(10), default="auto", nullable=False)
     timezone: Mapped[str] = mapped_column(String(64), default="Asia/Kolkata", nullable=False)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False, index=True)
+    # Login credentials (never serialized). NULL = this user cannot log in until a password is set.
+    password_hash: Mapped[str | None] = mapped_column(String(255))
+    # Bumped on logout / password change: every token issued with an older version is rejected.
+    token_version: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
 
     profile = relationship("UserProfile", back_populates="user", uselist=False,
                            cascade="all, delete-orphan", passive_deletes=True)

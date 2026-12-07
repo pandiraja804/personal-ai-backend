@@ -43,6 +43,6 @@ def scheduler_status():
 
 @bp.post("/scheduler/run")
 def run_now():
-    """Manually trigger the idempotent reconcile pass (safe to call any time)."""
-    get_current_user_id()
-    return success(scheduler_service.reconcile())
+    """Manually trigger the idempotent reconcile pass for the calling user only (safe to call any time)."""
+    user_id = get_current_user_id()
+    return success(scheduler_service.reconcile(user_ids=[user_id]))

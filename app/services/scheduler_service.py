@@ -5,8 +5,10 @@ Design:
 - Every job calls `reconcile(now)`, which executes whatever is due and not yet done. It is idempotent,
   so restarts, duplicate triggers, or a second process cannot create duplicate reminders.
 - On startup (and every 15 min) `reconcile` runs as a recovery pass for anything missed during downtime.
-- A database advisory lock (MySQL GET_LOCK / PostgreSQL pg_try_advisory_lock) ensures only one process
-  runs the scheduler.
+- Every web process runs APScheduler, but each job run first takes a database advisory lock
+  (MySQL GET_LOCK / PostgreSQL pg_try_advisory_lock) and skips if another process holds it. So exactly one
+  process does the work per trigger, and a process that starts while an old one is shutting down
+  (deploys) still runs the next trigger.
 
 Timeline (Asia/Kolkata, configurable tracking window 09:00-21:00):
   09:00          daily goal prompt (+ yesterday's top recommendation)
@@ -17,6 +19,7 @@ Timeline (Asia/Kolkata, configurable tracking window 09:00-21:00):
 import logging
 import os
 import sys
+from contextlib import contextmanager
 from datetime import date, datetime, time, timedelta
 
 from flask import Flask, current_app
@@ -34,7 +37,6 @@ GROUP_RECOVERY_AFTER_MIN = 60
 LOCK_NAME = "personal_ai_assistant_scheduler"
 
 _scheduler = None
-_lock_conn = None
 _status: dict = {"running": False, "last_reconcile": None, "last_result": None, "reason": None}
 
 
@@ -171,11 +173,14 @@ def _yesterday_recommendation(user_id: int, d: date) -> str | None:
     return None
 
 
-def reconcile(now: datetime | None = None) -> dict:
-    """Idempotent catch-up for all active users: yesterday (finalize) + today."""
+def reconcile(now: datetime | None = None, user_ids: list[int] | None = None) -> dict:
+    """Idempotent catch-up: yesterday (finalize) + today, for all active users or only `user_ids`."""
     now = now or now_local()
     totals: dict = {}
-    users = db.session.scalars(select(User.id).where(User.is_active.is_(True))).all()
+    q = select(User.id).where(User.is_active.is_(True))
+    if user_ids is not None:
+        q = q.where(User.id.in_(user_ids))
+    users = db.session.scalars(q).all()
     for uid in users:
         for d in (now.date() - timedelta(days=1), now.date()):
             try:
@@ -196,7 +201,11 @@ def reconcile(now: datetime | None = None) -> dict:
 def _job(app: Flask, name: str):
     with app.app_context():
         try:
-            result = reconcile()
+            with run_lock() as acquired:
+                if not acquired:
+                    log.debug("Scheduler job %s skipped: another process is running it", name)
+                    return
+                result = reconcile()
             log.info("Scheduler job %s done: %s", name, {k: v for k, v in result.items() if v})
         except Exception:
             log.exception("Scheduler job %s failed", name)
@@ -204,23 +213,29 @@ def _job(app: Flask, name: str):
             db.session.remove()
 
 
-def _acquire_lock(app: Flask) -> bool:
-    global _lock_conn
+@contextmanager
+def run_lock():
+    """Non-blocking cross-process lock for one scheduler run; yields True if this process got it.
+    Held on a dedicated connection (session-level lock) and always released afterwards."""
+    conn = db.engine.connect()
+    acquired = False
     try:
-        conn = db.engine.connect()
         if conn.dialect.name == "postgresql":
-            # Session-level advisory lock: held until this connection closes, like MySQL GET_LOCK.
-            got = conn.execute(text("SELECT pg_try_advisory_lock(hashtext(:n))"), {"n": LOCK_NAME}).scalar()
-            conn.commit()  # end the implicit transaction; the session-level lock stays held
+            acquired = bool(conn.execute(text("SELECT pg_try_advisory_lock(hashtext(:n))"),
+                                         {"n": LOCK_NAME}).scalar())
         else:
-            got = conn.execute(text("SELECT GET_LOCK(:n, 0)"), {"n": LOCK_NAME}).scalar()
-        if got in (1, True):
-            _lock_conn = conn  # keep the connection open to hold the lock for the process lifetime
-            return True
-        conn.close()
-    except Exception:
-        log.exception("Could not acquire scheduler lock")
-    return False
+            acquired = conn.execute(text("SELECT GET_LOCK(:n, 0)"), {"n": LOCK_NAME}).scalar() == 1
+        conn.commit()
+        yield acquired
+    finally:
+        try:
+            if acquired:
+                unlock = ("SELECT pg_advisory_unlock(hashtext(:n))" if conn.dialect.name == "postgresql"
+                          else "SELECT RELEASE_LOCK(:n)")
+                conn.execute(text(unlock), {"n": LOCK_NAME})
+                conn.commit()
+        finally:
+            conn.close()
 
 
 def _should_skip() -> str | None:
@@ -242,10 +257,6 @@ def start_scheduler(app: Flask):
         _status["reason"] = f"not started: {reason}"
         return None
     with app.app_context():
-        if not _acquire_lock(app):
-            _status["reason"] = "not started: another process holds the scheduler lock"
-            log.warning("Scheduler not started: another process holds the lock")
-            return None
         tz = get_tz()
     from apscheduler.schedulers.background import BackgroundScheduler
 

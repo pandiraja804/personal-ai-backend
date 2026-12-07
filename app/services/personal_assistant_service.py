@@ -123,8 +123,15 @@ def _small_talk(user_id, session_id, message, cls, language):
         reply = {"tanglish": "Naan nalla irukken, thanks for asking! Ungalukku epdi pogudhu?",
                  "ta": "நான் நன்றாக இருக்கிறேன், கேட்டதற்கு நன்றி! உங்கள் நாள் எப்படி போகிறது?"}.get(
             language, "I'm doing well, thanks for asking! How is your day going?")
-    return HandlerResult(facts=reply, fallback_reply=reply, data=data,
-                         extra_instructions="Reply naturally and briefly. Only mention schedule data if it is in CONTEXT.")
+    if data.get("day_status"):  # real numbers from the database: the AI must use them as given
+        return HandlerResult(facts=reply, fallback_reply=reply, data=data,
+                             extra_instructions="Tell the user how their day is going, briefly and warmly.")
+    # Casual chat: the template is only an offline fallback / example, so the AI answers what was
+    # actually asked (a joke about cats, a fact about space) instead of repeating a fixed line.
+    return HandlerResult(fallback_reply=reply, data=data,
+                         extra_instructions="Reply naturally and briefly to exactly what the user said (if they ask "
+                                            "for a joke or fact on a topic, use that topic). Do not mention their "
+                                            "schedule, tasks or productivity. Example of a suitable reply: " + reply)
 
 
 # ---------------------------------------------------------------- profile
@@ -225,15 +232,18 @@ def _motivation(user_id, session_id, message, cls, language):
     pool = _MOTIVATION.get(language) if language in ("ta", "tanglish") else (
         _MOTIVATION["tired"] if tired else _MOTIVATION["en"])
     reply = _pick(pool, message)
-    return HandlerResult(facts=reply, fallback_reply=reply,
-                         extra_instructions="Give warm, practical encouragement in 2-4 sentences. Do NOT mention "
-                                            "their schedule or tasks unless the user asked.")
+    return HandlerResult(fallback_reply=reply,
+                         extra_instructions="Respond to what the user actually said with warm, practical "
+                                            "encouragement in 2-4 sentences (address their specific feeling or "
+                                            "situation). Do NOT mention their schedule or tasks unless the user "
+                                            "asked. Example of the tone: " + reply)
 
 
 @register_intent("FOCUS_HELP")
 def _focus(user_id, session_id, message, cls, language):
     q = message.lower()
-    if re.search(r"start (a )?\d+.?min|start (a )?focus|start (a )?timer|start (a )?pomodoro", q):
+    timer = bool(re.search(r"start (a )?\d+.?min|start (a )?focus|start (a )?timer|start (a )?pomodoro", q))
+    if timer:
         reply = ("I can't start a timer from the chat — there's no focus-timer feature in the app yet. "
                  "Set a 25-minute timer on your phone or computer, then:\n"
                  "1. Pick one task and close everything else.\n2. Put your phone face down, on Do Not Disturb.\n"
@@ -250,8 +260,14 @@ def _focus(user_id, session_id, message, cls, language):
         reply = ("Let's get focused:\n1. Select one task.\n2. Keep your phone away (or on Do Not Disturb).\n"
                  "3. Work for 25 minutes without switching tasks.\n"
                  "4. Take a 5-minute break, then repeat. After four rounds, take a longer 15–30 minute break.")
-    return HandlerResult(facts=reply, fallback_reply=reply,
-                         extra_instructions="Give this focus advice concisely. Never claim a timer was started.")
+    if timer:  # a real product limitation: state it exactly
+        return HandlerResult(facts=reply, fallback_reply=reply,
+                             extra_instructions="Explain this concisely. Never claim a timer was started.")
+    return HandlerResult(fallback_reply=reply,
+                         extra_instructions="Give practical, specific advice for the user's actual focus, "
+                                            "concentration or productivity question in a few short points. Do not "
+                                            "mention their schedule unless they asked. Never claim a timer was "
+                                            "started. A generic example you may adapt: " + reply)
 
 
 # ---------------------------------------------------------------- learning

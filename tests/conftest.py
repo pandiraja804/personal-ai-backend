@@ -34,10 +34,15 @@ def app(tmp_path_factory):
 def clean_db(app):
     with app.app_context():
         tables = [t.name for t in reversed(db.metadata.sorted_tables)]
-        db.session.execute(text("SET FOREIGN_KEY_CHECKS=0"))
-        for t in tables:
-            db.session.execute(text(f"TRUNCATE TABLE `{t}`"))
-        db.session.execute(text("SET FOREIGN_KEY_CHECKS=1"))
+        if db.engine.dialect.name == "postgresql":
+            # One statement; RESTART IDENTITY resets ids to 1 like MySQL's TRUNCATE (tests rely on user id 1).
+            quoted = ", ".join(f'"{t}"' for t in tables)
+            db.session.execute(text(f"TRUNCATE TABLE {quoted} RESTART IDENTITY CASCADE"))
+        else:
+            db.session.execute(text("SET FOREIGN_KEY_CHECKS=0"))
+            for t in tables:
+                db.session.execute(text(f"TRUNCATE TABLE `{t}`"))
+            db.session.execute(text("SET FOREIGN_KEY_CHECKS=1"))
         db.session.commit()
         db.session.remove()
     datetime_utils.freeze_now(None)

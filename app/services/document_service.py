@@ -12,13 +12,14 @@ import logging
 import os
 import re
 import uuid
+from contextvars import ContextVar
 from datetime import date, datetime, time, timedelta
 
 from flask import current_app
 from werkzeug.datastructures import FileStorage
 from werkzeug.utils import secure_filename
 
-from ..utils.datetime_utils import today_local
+from ..utils.datetime_utils import get_tz, today_local
 from ..utils.errors import AIServiceError, ValidationError
 from ..utils.validators import parse_date, parse_time
 from . import ai_service
@@ -29,7 +30,7 @@ MAX_AI_TEXT_CHARS = 15000
 MAX_ENTRIES = 2000
 # Stored in every extraction result. Records without it were produced by the pre-fix parser
 # (which read a 'Day' column as the date) and their counts are not trustworthy.
-PARSER_VERSION = "2026.12.03.2"
+PARSER_VERSION = "2026.12.06.1"
 
 _SIGNATURES = {"pdf": b"%PDF", "xlsx": b"PK\x03\x04", "docx": b"PK\x03\x04"}
 
@@ -47,6 +48,23 @@ _HEADER_SYNONYMS = {
 
 _T = r"\d{1,2}(?:[:.]\d{2})?\s*(?:[ap]\.?m\.?)?"
 _RANGE_RE = re.compile(rf"({_T})\s*(?:-|–|—|to|till|until)\s*({_T})", re.I)
+
+# Per-document parsing context, set by extract_schedule() for the duration of one extraction:
+#   _DATE_ORDER  "dmy" (default, Indian convention) or "mdy" when the document's numeric dates can
+#                only be month/day/year (e.g. 12/25/2026).
+#   _WEEK_ANCHOR Monday of the week that weekday names ("Monday", "Tue") are mapped to; None = weekday
+#                names are not dates (outside an extraction).
+#   _WEEKDAYS_USED collects the weekday names that were mapped, so the preview can warn about it.
+_DATE_ORDER: ContextVar[str] = ContextVar("schedule_date_order", default="dmy")
+_WEEK_ANCHOR: ContextVar[date | None] = ContextVar("schedule_week_anchor", default=None)
+_WEEKDAYS_USED: ContextVar[set | None] = ContextVar("schedule_weekdays_used", default=None)
+
+_WEEKDAY_NAMES = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
+_WEEKDAY_LEAD = re.compile(r"^(mon|tue|tues|wed|thu|thur|thurs|fri|sat|sun)(day|sday|nesday|rsday|urday)?\b\.?[\s:,|-]*",
+                           re.I)
+_NUMERIC_DATE = re.compile(r"^(\d{1,2})([/.-])(\d{1,2})\2(\d{4})$")
+_NUMERIC_DATE_ANY = re.compile(r"(?<![\d/.-])(\d{1,2})[/.-](\d{1,2})[/.-](\d{4})(?![\d/.-])")
+_ISO_DATETIME = re.compile(r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}")
 
 
 # ---------------------------------------------------------------- file handling
@@ -164,6 +182,34 @@ def _cell_str(v) -> str:
     return str(v).strip()
 
 
+def _iso_local(s: str) -> datetime | None:
+    """'2026-12-06T18:30:00Z' / '...+00:00' -> the Asia/Kolkata wall-clock datetime (2026-12-07 00:00).
+    A value without an offset ('2026-12-07T09:00') is already local wall-clock time."""
+    if not _ISO_DATETIME.match(s):
+        return None
+    try:
+        dt = datetime.fromisoformat(s.strip().replace("Z", "+00:00").replace("z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is not None:
+        dt = dt.astimezone(get_tz()).replace(tzinfo=None)
+    return dt
+
+
+def _weekday_date(s: str) -> date | None:
+    """'Monday' / 'Tue' -> that day in the anchor week (only while a document is being extracted)."""
+    anchor = _WEEK_ANCHOR.get()
+    m = _WEEKDAY_LEAD.fullmatch(s.strip()) if anchor else None
+    if not m:
+        return None
+    key = m.group(1).lower()[:3]
+    idx = next(i for i, n in enumerate(_WEEKDAY_NAMES) if n.startswith(key))
+    used = _WEEKDAYS_USED.get()
+    if used is not None:
+        used.add(_WEEKDAY_NAMES[idx].capitalize())
+    return anchor + timedelta(days=idx)
+
+
 def _try_date(v) -> date | None:
     if isinstance(v, datetime):
         return v.date()
@@ -172,8 +218,17 @@ def _try_date(v) -> date | None:
     s = _cell_str(v)
     if not s or len(s) > 40:
         return None
+    iso = _iso_local(s)
+    if iso:
+        return iso.date()
+    wd = _weekday_date(s)
+    if wd:
+        return wd
     s = re.sub(r"^(mon|tue|wed|thu|fri|sat|sun)[a-z]*[,\s]+", "", s, flags=re.I)
     s = re.sub(r"(\d)(st|nd|rd|th)\b", r"\1", s)
+    m = _NUMERIC_DATE.match(s)
+    if m and _DATE_ORDER.get() == "mdy":  # 12/25/2026 -> 25/12/2026 for the day-first parser
+        s = f"{m.group(3)}{m.group(2)}{m.group(1)}{m.group(2)}{m.group(4)}"
     try:
         return parse_date(s.split(" ")[0] if re.match(r"\d{4}-\d{2}-\d{2} ", s) else s)
     except ValidationError:
@@ -185,16 +240,42 @@ def _try_time(v) -> time | None:
         return v.replace(second=0, microsecond=0)
     if isinstance(v, datetime):
         return v.time().replace(second=0, microsecond=0)
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, int) and 0 <= v <= 23:  # an Excel/CSV number in a time column: the hour
+        return time(v)
     if isinstance(v, float) and 0 <= v < 1:  # Excel time fraction
         minutes = round(v * 24 * 60)
+        return time(minutes // 60 % 24, minutes % 60)
+    if isinstance(v, float) and v >= 1 and not v.is_integer():  # Excel date+time serial: keep the time part
+        minutes = round((v % 1) * 24 * 60)
         return time(minutes // 60 % 24, minutes % 60)
     s = _cell_str(v)
     if not s:
         return None
+    iso = _iso_local(s)  # '2026-12-07 09:30' (Excel datetime cell) or ISO with T/Z/offset
+    if iso:
+        return iso.time().replace(second=0, microsecond=0)
     try:
         return parse_time(s)
     except ValidationError:
         return None
+
+
+def _time_text(v) -> str | None:
+    """A time cell from a Start/End/Time column as text for the preview: native Excel values (time,
+    datetime, number) -> 'HH:MM'; a bare hour '9' in such a column -> '09:00'. (Bare numbers are not
+    times anywhere else, e.g. '2 - 3' in free text stays unparsed.)"""
+    if v is None:
+        return None
+    if isinstance(v, (time, datetime, int, float)) and not isinstance(v, bool):
+        t = _try_time(v)
+        if t:
+            return t.strftime("%H:%M")
+    text = _cell_str(v)
+    if re.fullmatch(r"\d{1,2}", text) and int(text) <= 23:
+        return f"{int(text):02d}:00"
+    return text
 
 
 def _parse_range(text: str) -> tuple[str, str] | None:
@@ -205,23 +286,31 @@ def _parse_range(text: str) -> tuple[str, str] | None:
 
 
 def _normalize_pair(start: str, end: str) -> tuple[str, str]:
-    """Propagate am/pm: '9 - 10 AM' -> both AM; '11 AM - 12 PM' unchanged."""
+    """Propagate am/pm: '9 - 10 AM' -> both AM; '11 AM - 12 PM' unchanged; '12 - 1 PM' -> 12 PM - 1 PM."""
     def mer(s):
         m = re.search(r"([ap])\.?m\.?", s, re.I)
         return m.group(1).lower() + "m" if m else None
     ms, me = mer(start), mer(end)
+    sh = int(re.match(r"\d{1,2}", start).group())
+    eh = int(re.match(r"\d{1,2}", end).group())
     if me and not ms:
-        sh = int(re.match(r"\d{1,2}", start).group())
-        eh = int(re.match(r"\d{1,2}", end).group())
-        # '11 - 12 PM' => 11 AM ; '1 - 2 PM' => 1 PM
+        # '11 - 12 PM' => 11 AM ; '1 - 2 PM' => 1 PM ; '12 - 1 PM' => 12 PM (noon) ; '11 - 1 PM' => 11 AM
         guess = me
-        if me == "pm" and eh == 12 and sh < 12:
+        if me == "pm" and sh == 12:
+            guess = "pm"
+        elif me == "pm" and eh == 12 and sh < 12:
             guess = "am"
         elif me == "pm" and sh > eh and eh != 12:
             guess = "am"
         start = f"{start} {guess}"
-    if ms and not me:
+    elif ms and not me:
         end = f"{end} {ms}"
+        if ms == "am" and sh < 12 and (eh == 12 or eh < sh):  # '11 AM - 12' / '10 AM - 1' -> ends after noon
+            end = f"{end[:-2].strip()} pm"
+    elif not ms and not me and eh < sh <= 12 and eh < 12:
+        # '12 - 1' / '10:30 - 1:30' with no am/pm: a range cannot end before it starts -> the end is PM
+        mm = re.search(r"[:.](\d{2})", end)
+        end = f"{eh + 12}:{mm.group(1) if mm else '00'}"
     return start, end
 
 
@@ -270,8 +359,10 @@ def _parse_tables(rows: list[list]) -> list[dict]:
         if mapped:
             header, wide_dates = mapped, None
             continue
-        # wide format: first col time header, other cols are dates
-        date_cols = {i: d for i, c in enumerate(cells) if i > 0 and (d := _try_date(c))}
+        # wide format: first col time header, other cols are dates (or weekday names). Never inside a
+        # recognised table: a data row with an empty first cell and a date in another column is a row.
+        date_cols = ({i: d for i, c in enumerate(cells) if i > 0 and (d := _try_date(c))}
+                     if header is None else {})
         if len(date_cols) >= 1 and (_norm_header(cells[0]) == "time" or not _cell_str(cells[0])):
             wide_dates, header = date_cols, None
             continue
@@ -299,15 +390,18 @@ def _parse_tables(rows: list[list]) -> list[dict]:
             start, end = get("start"), get("end")
             if start is None and "time" in header:
                 rng = _parse_range(_cell_str(get("time")))
-                start, end = (rng if rng else (None, None))
+                if rng:
+                    start, end = rng
+                else:  # a single time in the Time column (+ an End column)
+                    start = get("time") if _try_time(get("time")) else None
             elif start is not None and end is None:
                 rng = _parse_range(_cell_str(start))
                 if rng:
                     start, end = rng
             entries.append({
                 "date": d.isoformat() if d else raw_date_text or None,
-                "start_time": _cell_str(start) if not isinstance(start, (time, datetime)) else _cell_str(start),
-                "end_time": _cell_str(end) if end is not None else None,
+                "start_time": _time_text(start),
+                "end_time": _time_text(end),
                 "activity": _cell_str(get("activity")),
                 "notes": _cell_str(get("notes")) or None,
                 "_excel_start": start if isinstance(start, float) else None,
@@ -350,6 +444,14 @@ def _parse_line(line: str, current_date: date | None) -> dict | None:
     dm = _DATE_IN_LINE.search(line)
     line_date = _try_date(dm.group(1)) if dm else None
     rest = line[dm.end():] if dm else line
+    if not dm and _WEEK_ANCHOR.get():  # "Monday", "Tue: 9-10 AM Gym"
+        wm = _WEEKDAY_LEAD.match(line)
+        after = line[len(wm.group(1)):].lstrip(" .") if wm else ""
+        # A full name ("Monday ...") or an abbreviation used as a label ("Sun:", "Tue 9-10"), never a
+        # word that merely starts like one ("Sun salutations 6-7 AM").
+        is_label = bool(wm) and (bool(wm.group(2)) or not after or after[0] in ":,-|" or after[0].isdigit())
+        if is_label and (wd := _weekday_date(wm.group(0).strip(" \t:,|-"))):
+            line_date, rest = wd, line[wm.end():]
     rng_m = _RANGE_RE.search(rest)
     if not rng_m:
         return {"_date_heading": line_date} if line_date and len(rest.strip(" :-|,")) < 3 else None
@@ -410,9 +512,9 @@ def validate_entry(e: dict) -> tuple[dict | None, str | None]:
     if not e.get("date"):
         return None, "Missing date"
     raw_date = e["date"]
-    if isinstance(raw_date, str) and re.match(r"\d{4}-\d{2}-\d{2}[T ]", raw_date):
-        raw_date = raw_date[:10]
-    d = _try_date(raw_date)
+    if isinstance(raw_date, str):
+        raw_date = raw_date.strip()
+    d = _try_date(raw_date)  # ISO date-times with T/Z/offset are converted to the Asia/Kolkata date
     if not d:
         return None, f"Invalid date '{e.get('date')}'"
     today = today_local()
@@ -440,7 +542,9 @@ def validate_entries(raw_entries: list[dict]) -> dict:
             rejected.append({"row": idx + 1, "entry": {k: v for k, v in (e or {}).items() if not k.startswith("_")}
                              if isinstance(e, dict) else e, "reason": reason})
             continue
-        key = (clean["date"], clean["start_time"], clean["end_time"], clean["activity"].lower())
+        # Same key as the database's uq_schedule_items_plan_original (date, start, activity) — a pair
+        # differing only in end time would otherwise pass the preview and fail on approval.
+        key = (clean["date"], clean["start_time"], clean["activity"].lower())
         if key in seen:
             rejected.append({"row": idx + 1, "entry": clean, "reason": "Duplicate row within the document"})
             continue
@@ -452,17 +556,59 @@ def validate_entries(raw_entries: list[dict]) -> dict:
             if not actual.lower().startswith(wd.strip().lower()[:3]):
                 warnings.append(f"Row {idx + 1}: date {clean['date']} is a {actual}, but the Day column says '{wd.strip()}'.")
     valid.sort(key=lambda x: (x["date"], x["start_time"]))
-    for a, b in zip(valid, valid[1:]):
-        if a["date"] == b["date"] and b["start_time"] < a["end_time"]:
-            warnings.append(f"{a['date']}: '{a['activity']}' ({a['start_time']}-{a['end_time']}) overlaps "
-                            f"'{b['activity']}' ({b['start_time']}-{b['end_time']})")
+    # Compare each entry with the longest-running earlier entry of the same day, so 9-12 overlapping
+    # 10-11 AND 11-12 is reported for both (not only for the adjacent pair).
+    longest = None
+    for b in valid:
+        if longest and longest["date"] == b["date"] and b["start_time"] < longest["end_time"]:
+            warnings.append(f"{longest['date']}: '{longest['activity']}' ({longest['start_time']}-{longest['end_time']}) "
+                            f"overlaps '{b['activity']}' ({b['start_time']}-{b['end_time']})")
+        if longest is None or longest["date"] != b["date"] or b["end_time"] > longest["end_time"]:
+            longest = b
     return {"entries": valid, "rejected": rejected, "warnings": warnings}
 
 
 # ---------------------------------------------------------------- public API
 
-def extract_schedule(ext: str, content: bytes) -> dict:
-    """Returns preview dict: entries, rejected, warnings, method, date_range."""
+def _detect_date_order(corpus: str) -> tuple[str, str | None]:
+    """Day-first (dd/mm/yyyy) unless the document's numeric dates can only be month-first."""
+    day_first = month_first = ambiguous = 0
+    for a, b, _ in _NUMERIC_DATE_ANY.findall(corpus):
+        a, b = int(a), int(b)
+        if a > 12 >= b:
+            day_first += 1
+        elif b > 12 >= a:
+            month_first += 1
+        elif a != b and a <= 12 and b <= 12:
+            ambiguous += 1
+    if month_first and not day_first:
+        return "mdy", "Dates were read as month/day/year (e.g. 12/25/2026 = 25 December 2026)."
+    if month_first and day_first:
+        return "dmy", ("The document mixes day/month and month/day dates; they were read as day/month/year. "
+                       "Please check the dates.")
+    if ambiguous:
+        return "dmy", "Dates like 05/12/2026 were read as day/month/year (5 December 2026)."
+    return "dmy", None
+
+
+def _week_anchor(week_start, corpus: str) -> tuple[date, str]:
+    """Monday of the week that weekday names map to: the requested week_start, else the week of the
+    first full date written in the document (e.g. a title 'Week of 7 Dec 2026'), else the coming week."""
+    if week_start:
+        d = parse_date(week_start, "week_start")
+        return d - timedelta(days=d.weekday()), "requested"
+    for m in _DATE_IN_LINE.finditer(corpus):
+        d = _try_date(m.group(1))
+        if d:
+            return d - timedelta(days=d.weekday()), "document"
+    today = today_local()
+    return today + timedelta(days=(7 - today.weekday()) % 7), "default"
+
+
+def extract_schedule(ext: str, content: bytes, week_start=None) -> dict:
+    """Returns preview dict: entries, rejected, warnings, method, date_range.
+    week_start (optional, any date in the wanted week) places a weekday-based timetable
+    ("Monday 9-10 Gym") on real dates."""
     text = ""
     rows: list[list] = []
     sheet_info = None
@@ -475,6 +621,36 @@ def extract_schedule(ext: str, content: bytes) -> dict:
     elif ext == "pdf":
         text = _read_pdf(content)
 
+    corpus = text + "\n" + "\n".join(" | ".join(_cell_str(c) for c in r) for r in rows if r)
+    order, order_warning = _detect_date_order(corpus)
+    order_token = _DATE_ORDER.set(order)
+    try:
+        anchor, anchor_source = _week_anchor(week_start, corpus)
+        anchor_token, used_token = _WEEK_ANCHOR.set(anchor), _WEEKDAYS_USED.set(set())
+        try:
+            result = _extract(rows, text)
+            weekdays_used = _WEEKDAYS_USED.get()
+        finally:
+            _WEEK_ANCHOR.reset(anchor_token)
+            _WEEKDAYS_USED.reset(used_token)
+    finally:
+        _DATE_ORDER.reset(order_token)
+    if order_warning and result["entries"]:
+        result["warnings"].insert(0, order_warning)
+    if weekdays_used and result["entries"]:
+        how = {"requested": "the week you chose",
+               "document": "the week of the date written in the document",
+               "default": "the coming week"}[anchor_source]
+        result["warnings"].insert(0, f"Weekday names were placed on {how}: Monday {anchor:%d %b %Y} – "
+                                     f"Sunday {anchor + timedelta(days=6):%d %b %Y}. Upload with week_start to "
+                                     "use a different week.")
+        result["week_start"] = anchor.isoformat()
+    if sheet_info is not None:
+        result["sheets"] = sheet_info
+    return result
+
+
+def _extract(rows: list[list], text: str) -> dict:
     candidates = _parse_tables(rows) if rows else []
     if text:
         candidates += _parse_text(text)
@@ -502,6 +678,4 @@ def extract_schedule(ext: str, content: bytes) -> dict:
     result["method"] = method
     result["counts"] = {"valid": len(result["entries"]), "rejected": len(result["rejected"])}
     result["parser_version"] = PARSER_VERSION
-    if sheet_info is not None:
-        result["sheets"] = sheet_info
     return result
