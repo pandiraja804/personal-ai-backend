@@ -67,83 +67,18 @@ def create_user(name: str, email: str):
     click.echo(f"Created user {user.id} ({email}).")
 
 
-USERNAME_RE = r"[a-z0-9][a-z0-9._-]{1,63}"
-
-
 @auth_cli.command("init-admin")
 def init_admin():
     """Create the default admin login (ADMIN_USERNAME / ADMIN_PASSWORD) only if it does not exist.
 
-    Idempotent and safe to run on every deploy:
-      - a user with that username already exists -> nothing changes (credentials are never overwritten);
-      - no account can log in yet -> the login is attached to the oldest active user without one
-        (user 1 in a single-user install), so the admin sees the existing schedules, chats and memories;
-      - otherwise a new user is created.
-    The password comes from ADMIN_PASSWORD (development falls back to the local default, never on
-    Render), is stored only as a hash, and is never printed. Problems are reported as SKIPPED with
-    exit code 0 so a missing variable never stops the web server from starting.
+    Idempotent and safe on every deploy; never overwrites an existing password, never prints it.
+    Problems are reported as SKIPPED with exit code 0 so a missing variable never stops the web server
+    from starting. Rules: app/services/admin_bootstrap.py (the server also runs it at start-up).
     """
-    import os
-    import re
+    from .services.admin_bootstrap import ensure_admin
 
-    from flask import current_app
-    from sqlalchemy.exc import IntegrityError
-
-    from .extensions import db
-    from .models import User
-    from .utils.auth import hash_password, validate_new_password
-    from .utils.errors import ValidationError
-
-    cfg = current_app.config
-    username = (cfg.get("ADMIN_USERNAME") or "admin").strip().lower()
-    if not re.fullmatch(USERNAME_RE, username):
-        click.echo("init-admin SKIPPED: ADMIN_USERNAME must be 2-64 characters: a-z, 0-9, '.', '_' or '-'.")
-        return
-
-    existing = db.session.scalar(select(User).where(func.lower(User.username) == username))
-    if existing is not None:
-        click.echo(f"init-admin: user '{username}' already exists (id {existing.id}); credentials unchanged.")
-        return
-
-    on_render = bool(os.getenv("RENDER"))
-    # The development default may only ever reach a database on this machine: never Render's, even
-    # when DATABASE_URL points there from a local shell.
-    local_db = (db.engine.url.host or "localhost") in ("localhost", "127.0.0.1", "::1")
-    password, source = cfg.get("ADMIN_PASSWORD"), "ADMIN_PASSWORD"
-    if not password and cfg.get("DEFAULT_ADMIN_PASSWORD") and not on_render and local_db:
-        password, source = cfg["DEFAULT_ADMIN_PASSWORD"], "the development default"
-    if not password:
-        click.echo("init-admin SKIPPED: ADMIN_PASSWORD is not set, so no admin login was created.")
-        return
-    if source == "ADMIN_PASSWORD" and (on_render or not local_db or not cfg.get("DEBUG")):
-        try:
-            validate_new_password(password)  # production: same policy as change-password (>= 8 chars)
-        except ValidationError as exc:
-            click.echo(f"init-admin SKIPPED: ADMIN_PASSWORD rejected: {exc.message}")
-            return
-
-    any_login = db.session.scalar(select(User.id).where(User.password_hash.is_not(None)).limit(1))
-    target = None
-    if any_login is None:
-        target = db.session.scalar(
-            select(User).where(User.username.is_(None), User.password_hash.is_(None), User.is_active.is_(True))
-            .order_by(User.id).limit(1)
-        )
-    if target is not None:
-        target.username = username
-        target.password_hash = hash_password(password)
-        action = f"assigned to existing user {target.id} ({target.name})"
-    else:
-        target = User(name=cfg.get("ADMIN_NAME") or "Admin", username=username, password_hash=hash_password(password))
-        db.session.add(target)
-        action = "created as a new user"
-    try:
-        db.session.commit()
-    except IntegrityError:  # another process created it at the same moment
-        db.session.rollback()
-        click.echo(f"init-admin: user '{username}' already exists; credentials unchanged.")
-        return
-    click.echo(f"init-admin: login '{username}' {action} (id {target.id}), password from {source}.")
+    status, message = ensure_admin()
+    click.echo(f"init-admin{' SKIPPED' if status == 'skipped' else ''}: {message}")
 
 
 def register_commands(app: Flask) -> None:

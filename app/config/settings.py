@@ -96,6 +96,15 @@ class BaseConfig:
         _env("AUTH_TOKEN_TTL_HOURS", "12")
     )
 
+    # Signs JWT access tokens. Optional: falls back to SECRET_KEY. Changing it signs everyone out.
+    JWT_SECRET_KEY = _env("JWT_SECRET_KEY")
+
+    # Public sign-up (POST /api/v1/auth/register). Every new account can use the AI features, which
+    # spend OPENAI_API_KEY credits: set REGISTRATION_ENABLED=false to allow only existing accounts.
+    REGISTRATION_ENABLED = (
+        (_env("REGISTRATION_ENABLED", "true") or "true").lower() == "true"
+    )
+
     LOGIN_MAX_ATTEMPTS = int(
         _env("LOGIN_MAX_ATTEMPTS", "5")
     )

@@ -143,3 +143,82 @@ def test_development_default_never_reaches_a_remote_database(app, ctx, admin_cfg
     out = app.test_cli_runner().invoke(args=["auth", "init-admin"]).output
     monkeypatch.undo()
     assert "SKIPPED" in out and admins() == []
+
+
+def test_existing_admin_without_a_password_gets_one(app, ctx, admin_cfg):
+    db.session.add(User(name="Admin row, no password", username="admin"))
+    db.session.commit()
+    init_admin(app)
+    [admin] = admins()
+    assert auth.verify_password(admin.password_hash, "1234")
+
+
+def test_server_start_up_creates_the_admin_and_logs_without_the_password(app, ctx, client, auth_on, admin_cfg,
+                                                                           monkeypatch, caplog):
+    """Render: gunicorn start-up does the same as `flask auth init-admin`, so login works even when the
+    dashboard Start Command does not call init-admin."""
+    import logging
+
+    import sys
+
+    from app import _bootstrap_admin
+
+    monkeypatch.setattr(sys, "argv", ["gunicorn", "app:create_app()"])
+    # The Alembic run in the session fixture (migrations/env.py fileConfig) disables existing loggers.
+    monkeypatch.setattr(logging.getLogger("app"), "disabled", False)  # behave like gunicorn, not the CLI
+    monkeypatch.setenv("RENDER", "true")
+    admin_cfg["ADMIN_PASSWORD"] = "render admin password 1"
+    db.session.add(User(name="Default User"))
+    db.session.commit()
+
+    with caplog.at_level(logging.INFO):
+        _bootstrap_admin(app)
+        _bootstrap_admin(app)  # a restart changes nothing
+    db.session.expire_all()
+    [admin] = admins()
+    assert admin.id == 1
+    assert "Admin login assigned" in caplog.text and "Admin login exists" in caplog.text
+    assert "render admin password 1" not in caplog.text
+
+    r = login(client, username="admin", password="render admin password 1")
+    assert r.status_code == 200
+    token = r.get_json()["data"]["token"]
+    assert client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {token}"}).status_code == 200
+    assert login(client, username="admin", password="1234").status_code == 401
+
+
+def test_server_start_up_logs_why_it_skipped(app, ctx, admin_cfg, monkeypatch, caplog):
+    import logging
+
+    import sys
+
+    from app import _bootstrap_admin
+
+    monkeypatch.setattr(sys, "argv", ["gunicorn", "app:create_app()"])
+    # The Alembic run in the session fixture (migrations/env.py fileConfig) disables existing loggers.
+    monkeypatch.setattr(logging.getLogger("app"), "disabled", False)
+    monkeypatch.setenv("RENDER", "true")
+    with caplog.at_level(logging.INFO):
+        _bootstrap_admin(app)
+        admin_cfg["ADMIN_PASSWORD"] = "1234"
+        _bootstrap_admin(app)
+    assert "ADMIN_PASSWORD is not set" in caplog.text
+    assert "ADMIN_PASSWORD rejected" in caplog.text and "1234" not in caplog.text
+    assert admins() == []
+
+
+@pytest.mark.parametrize("argv, web", [
+    (["gunicorn", "app:create_app()"], True),
+    (["flask", "--app", "app", "run", "--port", "5000"], True),
+    (["flask.exe", "run"], True),
+    (["flask", "--app", "app", "db", "upgrade"], False),
+    (["flask", "--app", "app", "auth", "init-admin"], False),
+])
+def test_admin_setup_runs_only_in_the_web_server(argv, web, monkeypatch):
+    import sys
+
+    from app import _is_web_server_process
+
+    monkeypatch.setattr(sys, "argv", argv)
+    monkeypatch.delenv("FLASK_RELOAD", raising=False)
+    assert _is_web_server_process() is web

@@ -1,11 +1,15 @@
-"""Login / session endpoints. Everything else under /api/v1 requires the token returned here
-(when AUTH_REQUIRED is on)."""
-from flask import Blueprint
+"""Account and session endpoints. Everything else under /api/v1 requires the token returned by login
+(when AUTH_REQUIRED is on).
+
+Public:         POST /auth/register, POST /auth/login
+Authenticated:  GET /auth/me, POST /auth/logout, POST /auth/change-password
+"""
+from flask import Blueprint, current_app
 
 from ..extensions import db
-from ..utils.auth import (AuthError, check_throttle, clear_failures, hash_password, issue_token, record_failure,
-                          token_ttl_seconds, validate_new_password, verify_password)
+from ..utils.auth import AuthError, hash_password, issue_token, token_ttl_seconds, validate_new_password, verify_password
 from ..utils.current_user import get_current_user
+from ..utils.errors import AppError
 from ..utils.response import success
 from ..utils.validators import get_json_body, require_fields
 
@@ -13,8 +17,28 @@ bp = Blueprint("auth", __name__)
 
 
 def _session_payload(user) -> dict:
-    return {"token": issue_token(user), "token_type": "Bearer", "expires_in": token_ttl_seconds(),
+    token = issue_token(user)
+    # "token" is the original field name (kept for existing clients); "access_token" is the standard one.
+    return {"access_token": token, "token": token, "token_type": "Bearer", "expires_in": token_ttl_seconds(),
             "user": user.to_dict()}
+
+
+@bp.post("/auth/register")
+def register():
+    """Body: {"username", "email", "full_name", "password", "confirm_password"} -> 201 {"user": {...}}.
+
+    Does not sign the user in: the client shows the login page next.
+    """
+    from ..services.auth_service import register_user
+
+    if not current_app.config.get("REGISTRATION_ENABLED", True):
+        raise AppError("Sign-up is disabled on this server.", status=403, code="REGISTRATION_DISABLED")
+    if not current_app.config.get("AUTH_REQUIRED", True):
+        # Without token auth every request may claim any user via X-User-Id: separate accounts would not
+        # actually be private, so refuse to create them.
+        raise AppError("Sign-up needs AUTH_REQUIRED=true on the server.", status=403, code="REGISTRATION_DISABLED")
+    user = register_user(get_json_body())
+    return success({"user": user.to_dict()}, status=201, message="Account created successfully")
 
 
 @bp.post("/auth/login")
@@ -23,28 +47,15 @@ def login():
 
     The login name matches a user's username or email (case-insensitive), so either field works.
     """
-    from sqlalchemy import func, or_, select
-
-    from ..models import User
+    from ..services.auth_service import authenticate
 
     data = get_json_body()
     has_email_only = data.get("username") in (None, "") and data.get("email") not in (None, "")
     identifier_field = "email" if has_email_only else "username"
     require_fields(data, identifier_field, "password")
-    identifier = str(data[identifier_field]).strip().lower()
     password = data["password"] if isinstance(data["password"], str) else ""
-    throttle_key = f"login:{identifier}"
-    check_throttle(throttle_key)
-    user = db.session.scalar(
-        select(User).where(or_(func.lower(User.username) == identifier, func.lower(User.email) == identifier))
-        .order_by(User.id).limit(1)
-    )
-    # verify_password always runs a hash comparison, so unknown users take as long as wrong passwords.
-    if not verify_password(user.password_hash if user else None, password) or not user.is_active:
-        record_failure(throttle_key)
-        raise AuthError("Invalid username or password.")
-    clear_failures(throttle_key)
-    return success(_session_payload(user))
+    user = authenticate(str(data[identifier_field]), password)
+    return success(_session_payload(user), message="Login successful")
 
 
 @bp.get("/auth/me")
@@ -58,7 +69,7 @@ def logout():
     user = get_current_user()
     user.token_version += 1
     db.session.commit()
-    return success({"logged_out": True})
+    return success({"logged_out": True}, message="Logged out")
 
 
 @bp.post("/auth/change-password")

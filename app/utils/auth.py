@@ -1,22 +1,33 @@
-"""Password hashing, signed bearer tokens and login throttling.
+"""Password hashing, JWT access tokens, registration input rules and login throttling.
 
 - Passwords: Werkzeug scrypt hashes (never stored or logged in clear text).
-- Tokens: itsdangerous URL-safe payload {uid, tv} signed with HMAC-SHA256 using SECRET_KEY, with an expiry.
+- Tokens: JWT (RFC 7519), HS256, signed with JWT_SECRET_KEY (falls back to SECRET_KEY).
+  Claims: sub (user id), tv (users.token_version), iat, nbf, exp, iss, typ="access", jti.
   `tv` must equal users.token_version, so logout / password change revokes every older token.
-- Throttling: too many failed logins for one email within a window -> 429 (per process, in memory).
+- Throttling: too many failed logins for one login name within a window -> 429 (per process, in memory).
 """
-import hashlib
+import re
+import secrets
 import threading
 import time
 
+import jwt
 from flask import current_app
-from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
 from werkzeug.security import check_password_hash, generate_password_hash
 
 from .errors import AppError
 
-_SALT = "pai-auth-token-v1"
+JWT_ALGORITHM = "HS256"
+JWT_ISSUER = "personal-ai-backend"
+_LEEWAY_SECONDS = 10  # clock skew tolerated between processes / hosts
 MIN_PASSWORD_LENGTH = 8
+MAX_PASSWORD_LENGTH = 128
+# Login names: lower-case letters, digits, '.', '_' or '-', 3-64 characters, starting with a letter/digit.
+# No '@', so a username can never be mistaken for an e-mail address at login.
+USERNAME_RE = re.compile(r"[a-z0-9][a-z0-9._-]{2,63}")
+EMAIL_RE = re.compile(r"[^@\s]+@[^@\s]+\.[A-Za-z]{2,}")
+MAX_EMAIL_LENGTH = 254
+MAX_FULL_NAME_LENGTH = 120
 # Compared against when the email is unknown, so response time does not reveal which emails exist.
 _DUMMY_HASH = generate_password_hash("not-a-real-password-placeholder")
 
@@ -29,6 +40,11 @@ class AuthError(AppError):
 class TooManyAttemptsError(AppError):
     status = 429
     code = "TOO_MANY_ATTEMPTS"
+
+
+class AccountDisabledError(AppError):
+    status = 403
+    code = "ACCOUNT_DISABLED"
 
 
 def hash_password(password: str) -> str:
@@ -49,9 +65,49 @@ def validate_new_password(password) -> str:
     return password
 
 
-def _serializer() -> URLSafeTimedSerializer:
-    return URLSafeTimedSerializer(current_app.config["SECRET_KEY"], salt=_SALT,
-                                  signer_kwargs={"digest_method": hashlib.sha256})
+def registration_errors(username, email, password, confirm_password, full_name) -> tuple[dict, dict]:
+    """Validate a sign-up form. Returns (clean_values, field_errors); field_errors is empty when valid.
+
+    Values are normalised the way they are stored: username / email lower-case and trimmed.
+    """
+    errors: dict[str, str] = {}
+    username = username.strip().lower() if isinstance(username, str) else ""
+    email = email.strip().lower() if isinstance(email, str) else ""
+    full_name = " ".join(full_name.split()) if isinstance(full_name, str) else ""
+    password = password if isinstance(password, str) else ""
+    confirm_password = confirm_password if isinstance(confirm_password, str) else ""
+
+    if not username:
+        errors["username"] = "Username is required."
+    elif not USERNAME_RE.fullmatch(username):
+        errors["username"] = ("Username must be 3-64 characters: letters, numbers, '.', '_' or '-', "
+                              "starting with a letter or number.")
+    if not email:
+        errors["email"] = "Email is required."
+    elif len(email) > MAX_EMAIL_LENGTH or not EMAIL_RE.fullmatch(email):
+        errors["email"] = "Enter a valid email address."
+    if len(full_name) > MAX_FULL_NAME_LENGTH:
+        errors["full_name"] = f"Full name must be at most {MAX_FULL_NAME_LENGTH} characters."
+    if not password:
+        errors["password"] = "Password is required."
+    elif len(password) < MIN_PASSWORD_LENGTH:
+        errors["password"] = f"Password must be at least {MIN_PASSWORD_LENGTH} characters."
+    elif len(password) > MAX_PASSWORD_LENGTH:
+        errors["password"] = f"Password must be at most {MAX_PASSWORD_LENGTH} characters."
+    elif not (re.search(r"[A-Za-z]", password) and re.search(r"\d", password)):
+        errors["password"] = "Password must contain at least one letter and one number."
+    elif username and username in password.lower():
+        errors["password"] = "Password must not contain your username."
+    if not confirm_password:
+        errors["confirm_password"] = "Please confirm your password."
+    elif password and confirm_password != password:
+        errors["confirm_password"] = "Passwords do not match."
+    return {"username": username, "email": email, "full_name": full_name or username,
+            "password": password}, errors
+
+
+def _jwt_key() -> str:
+    return current_app.config.get("JWT_SECRET_KEY") or current_app.config["SECRET_KEY"]
 
 
 def token_ttl_seconds() -> int:
@@ -59,20 +115,28 @@ def token_ttl_seconds() -> int:
 
 
 def issue_token(user) -> str:
-    return _serializer().dumps({"uid": user.id, "tv": user.token_version})
+    now = int(time.time())
+    payload = {"sub": str(user.id), "tv": user.token_version, "typ": "access", "iss": JWT_ISSUER,
+               "iat": now, "nbf": now, "exp": now + token_ttl_seconds(), "jti": secrets.token_urlsafe(12)}
+    return jwt.encode(payload, _jwt_key(), algorithm=JWT_ALGORITHM)
 
 
 def read_token(token: str) -> dict:
-    """Return the verified payload, or raise AuthError (never says *why* beyond expired/invalid)."""
+    """Return {"uid": int, "tv": int}, or raise AuthError (never says *why* beyond expired/invalid)."""
     try:
-        payload = _serializer().loads(token, max_age=token_ttl_seconds())
-    except SignatureExpired:
+        payload = jwt.decode(token, _jwt_key(), algorithms=[JWT_ALGORITHM], issuer=JWT_ISSUER,
+                             leeway=_LEEWAY_SECONDS, options={"require": ["exp", "iat", "sub", "iss"]})
+    except jwt.ExpiredSignatureError:
         raise AuthError("Your session has expired. Please log in again.")
-    except BadSignature:
+    except jwt.InvalidTokenError:
         raise AuthError("Invalid authentication token.")
-    if not isinstance(payload, dict) or not isinstance(payload.get("uid"), int):
+    try:
+        uid = int(payload["sub"])
+    except (TypeError, ValueError):
         raise AuthError("Invalid authentication token.")
-    return payload
+    if payload.get("typ") != "access" or not isinstance(payload.get("tv"), int):
+        raise AuthError("Invalid authentication token.")
+    return {"uid": uid, "tv": payload["tv"]}
 
 
 # ---------------------------------------------------------------- login throttling

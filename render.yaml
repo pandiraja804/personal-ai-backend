@@ -23,6 +23,8 @@ services:
         value: production
       - key: AUTH_REQUIRED
         value: "true"
+      - key: REGISTRATION_ENABLED   # public sign-up; "false" = only existing accounts can sign in
+        value: "true"
       - key: SCHEDULER_ENABLED
         value: "true"
       - key: TIMEZONE

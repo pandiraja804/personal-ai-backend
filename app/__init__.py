@@ -36,6 +36,41 @@ def code_fingerprint(package_dir: str) -> float:
     return newest
 
 
+def _is_web_server_process() -> bool:
+    """True under gunicorn / `flask run` (the reloader's child), False for other `flask ...` commands
+    such as `flask db upgrade`, which may run before the schema exists."""
+    import sys
+
+    if os.path.basename(sys.argv[0]).lower().startswith("flask") and "run" not in sys.argv[1:]:
+        return False
+    if os.environ.get("FLASK_RELOAD", "false").lower() == "true" and os.environ.get("WERKZEUG_RUN_MAIN") != "true":
+        return False
+    return True
+
+
+def _bootstrap_admin(app: Flask) -> None:
+    from .services.admin_bootstrap import ensure_admin
+
+    log = logging.getLogger(__name__)
+    if not _is_web_server_process():
+        return
+    with app.app_context():
+        try:
+            status, message = ensure_admin()
+        except Exception as exc:  # e.g. database not reachable or not migrated yet
+            from .extensions import db
+            from .utils.errors import describe_db_error
+
+            db.session.rollback()
+            log.error("Admin login setup failed: %s", describe_db_error(exc))
+            return
+        finally:
+            from .extensions import db
+
+            db.session.remove()
+    (log.warning if status == "skipped" else log.info)("Admin login %s: %s", status, message)
+
+
 def create_app(config_name: str | None = None) -> Flask:
     app = Flask(__name__)
 
@@ -162,6 +197,12 @@ def create_app(config_name: str | None = None) -> Flask:
     from .commands import register_commands
 
     register_commands(app)
+
+    # Default admin login (same code as `flask auth init-admin`): runs once when the web server starts,
+    # so a deploy works even if the host's start command does not call init-admin. Idempotent; never
+    # overwrites a password; never stops start-up.
+    if not app.config.get("TESTING"):
+        _bootstrap_admin(app)
 
     # Start scheduler
     if (

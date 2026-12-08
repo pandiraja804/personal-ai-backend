@@ -81,9 +81,24 @@ def test_tampered_expired_and_malformed_tokens_are_rejected(client, auth_on, own
     token = login(client).get_json()["data"]["token"]
     assert client.get("/api/v1/auth/me", headers=bearer(token[:-2] + "xx")).status_code == 401
     assert client.get("/api/v1/auth/me", headers={"Authorization": token}).status_code == 401  # no scheme
-    monkeypatch.setattr(auth, "token_ttl_seconds", lambda: -1)
-    r = client.get("/api/v1/auth/me", headers=bearer(token))
+    assert client.get("/api/v1/auth/me", headers=bearer("not.a.jwt")).status_code == 401
+    monkeypatch.setattr(auth, "token_ttl_seconds", lambda: -60)  # issued already expired (beyond the leeway)
+    expired = login(client).get_json()["data"]["token"]
+    r = client.get("/api/v1/auth/me", headers=bearer(expired))
     assert r.status_code == 401 and "expired" in r.get_json()["error"]["message"]
+
+
+def test_token_signed_with_another_key_or_algorithm_is_rejected(client, auth_on, owner):
+    import time
+
+    import jwt
+
+    now = int(time.time())
+    claims = {"sub": str(owner), "tv": 0, "typ": "access", "iss": auth.JWT_ISSUER, "iat": now, "exp": now + 600}
+    forged = jwt.encode(claims, "some-other-secret-key-of-enough-length", algorithm="HS256")
+    assert client.get("/api/v1/auth/me", headers=bearer(forged)).status_code == 401
+    unsigned = jwt.encode(claims, None, algorithm="none")
+    assert client.get("/api/v1/auth/me", headers=bearer(unsigned)).status_code == 401
 
 
 def test_logout_revokes_existing_tokens(client, auth_on, owner):
@@ -114,7 +129,10 @@ def test_inactive_user_cannot_log_in_or_use_token(client, auth_on, owner):
     db.session.get(User, owner).is_active = False
     db.session.commit()
     assert client.get("/api/v1/auth/me", headers=bearer(token)).status_code == 401
-    assert login(client).status_code == 401
+    # Correct password: told the account is disabled (403); wrong password: the generic 401.
+    r = login(client)
+    assert r.status_code == 403 and r.get_json()["error"]["code"] == "ACCOUNT_DISABLED"
+    assert login(client, password="wrong password").status_code == 401
 
 
 def test_users_without_a_password_cannot_log_in(client, auth_on, ctx):
