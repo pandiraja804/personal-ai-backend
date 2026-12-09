@@ -200,7 +200,7 @@ CASES = [
     ("How does my Activity Tracker work?", "APP_HELP", ["9 AM and 9 PM", "Missed Check-ins"], NAME_LEAK),
     ("What is Productivity?", "APP_HELP", ["adherence"], ()),
     ("How do I upload my schedule?", "APP_HELP", ["My Schedule", "Approve"], ()),
-    ("What can Personal Memory do?", "APP_HELP", ["Nothing from normal chat is saved automatically"], ()),
+    ("What can Personal Memory do?", "APP_HELP", ["save it there automatically", "questions and casual chat are not saved"], ()),
     ("Explain the Schedule Assistant.", "APP_HELP", ["confirm"], ()),
     ("How do I change my settings?", "APP_HELP", ["Settings"], ()),
     # --- R. general knowledge (needs AI -> honest offline reply)

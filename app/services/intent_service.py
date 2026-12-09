@@ -50,17 +50,17 @@ Intents:
 - MEMORY_SAVE: explicitly asks to remember/save a personal fact ("remember that..."); put the fact in memory_text and a category (preference|career|skill|interest|goal|learning|important_info|other).
 - MOTIVATION: asks for motivation or encouragement.
 - GREETING: only a greeting (hi, hello, vanakkam). If a question follows the greeting, classify the question.
-- PROFILE_QUERY: asks about their own name, identity, profession, skills or interests ("what is my name", "who am I").
+- PROFILE_QUERY: asks about themselves: name, identity, background, profession, company, experience, skills, interests or projects ("what is my name", "who am I", "tell me about myself", "which project am I working on").
 - FREE_TIME: asks when they are free / free slots on a day.
 - FOCUS_HELP: asks for help focusing or concentrating.
-- LEARNING_PROGRESS: what to learn today, learning progress, what they learned on a day.
+- LEARNING_PROGRESS: what to learn today, learning progress, what they learned on a day, which topics/technologies they are learning.
 - SCHEDULE_ADD: asks to add/create a new schedule entry; put its name in activity, its date in date and times in new_start_time/new_end_time.
-- ACTIVITY_COMPLETE: says a scheduled activity is done/completed; put the activity name in activity.
+- ACTIVITY_COMPLETE: says a scheduled activity/task is done/completed; put the activity name in activity.
 - SMALL_TALK: how are you, what can you do, jokes, something interesting, thanks, how is my day going.
 - APP_HELP: how an app feature works (Activity Tracker, Productivity, Personal Memory, Schedule Assistant, upload, settings).
 - TRACKER_QUERY: what they completed/tracked, hours tracked, pending activities, missed check-ins.
 - MEMORY_FORGET: asks to forget/delete a saved personal memory; put the topic in memory_text.
-- GENERAL_CHAT: anything else (general knowledge, writing help, explanations).
+- GENERAL_CHAT: anything else (general knowledge, writing help, explanations), including statements sharing personal background ("I am X, I work at Y, I am learning Z").
 Times like "1 PM" -> "13:00", "1:30" in daytime context -> "13:30" when clearly afternoon."""
 
 

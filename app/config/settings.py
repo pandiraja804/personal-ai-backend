@@ -121,6 +121,11 @@ class BaseConfig:
     # Fallback when ADMIN_PASSWORD is unset. Development only: production has none.
     DEFAULT_ADMIN_PASSWORD = None
 
+    # Long-term personal memory: extract durable facts from chat messages (memory_extraction.py).
+    MEMORY_AUTO_EXTRACT = (_env("MEMORY_AUTO_EXTRACT", "true") or "true").lower() == "true"
+    # Use OpenAI for extraction (falls back to built-in rules when it is unavailable).
+    MEMORY_AI_EXTRACTION = (_env("MEMORY_AI_EXTRACTION", "true") or "true").lower() == "true"
+
     # OpenAI configuration
     OPENAI_API_KEY = _env("OPENAI_API_KEY")
     OPENAI_MODEL = _env("OPENAI_MODEL", "gpt-4o-mini")
@@ -236,6 +241,9 @@ class TestingConfig(BaseConfig):
     ]
 
     AUTH_REQUIRED = False
+
+    # Tests queue fake AI responses in order; extraction uses the deterministic rules unless a test enables it.
+    MEMORY_AI_EXTRACTION = False
 
 
 CONFIG_BY_NAME = {

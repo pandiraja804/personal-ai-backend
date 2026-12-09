@@ -1,12 +1,17 @@
-"""Module 6 – Personal profile and user-controlled memories.
+"""Module 6 – Personal profile and long-term personal memories.
 
-Memories are only created explicitly (REST API or an explicit "remember that ..." chat request).
-`relevant_memories()` is the single retrieval point; replace its body with vector search
-(e.g. ChromaDB keyed by personal_memories.id) to add RAG later without schema changes.
+Memories come from three places: the Personal Memory page / REST API (source "user"), an explicit
+"remember that ..." in chat ("chat_confirmed"), and automatic extraction from chat messages
+("chat_auto", see memory_extraction.py, stored through upsert_extracted()).
+
+`relevant_memories()` is the single retrieval point for the chatbot: it picks memories by the topic of
+the question (category routing) plus keyword overlap, never the whole memory. Replace its scoring with
+vector search (e.g. ChromaDB keyed by personal_memories.id) to add RAG later without schema changes.
 """
 import re
 
-from sqlalchemy import or_, select
+from sqlalchemy import func, or_, select
+from sqlalchemy.exc import IntegrityError
 
 from ..extensions import db
 from ..models import PersonalMemory, User, UserProfile
@@ -17,7 +22,12 @@ from ..utils.validators import like_pattern
 from .chat_service import HandlerResult, register_context_provider, register_intent
 
 MAX_LIST_ITEMS = 50
-MAX_MEMORIES_IN_CONTEXT = 8
+MAX_MEMORIES_IN_CONTEXT = 12
+MAX_MEMORIES_OVERVIEW = 40  # "tell me about myself"
+MAX_HISTORY_IN_CONTEXT = 5
+# Default importance of automatically extracted facts by category.
+EXTRACTED_IMPORTANCE = {"personal_profile": 5, "career": 5, "goal": 4, "skill": 4, "project": 4, "learning": 4,
+                        "preference": 4, "decision": 4}
 
 
 # ---------------------------------------------------------------- profile
@@ -143,7 +153,8 @@ def list_memories(user_id: int, category: str | None = None, q: str | None = Non
         like = like_pattern(q.strip())
         # ilike: case-insensitive on PostgreSQL too (MySQL's default collation already was).
         stmt = stmt.where(or_(PersonalMemory.title.ilike(like, escape="\\"),
-                              PersonalMemory.content.ilike(like, escape="\\")))
+                              PersonalMemory.content.ilike(like, escape="\\"),
+                              PersonalMemory.memory_key.ilike(like, escape="\\")))
     if not include_inactive:
         stmt = stmt.where(PersonalMemory.is_active.is_(True))
     rows = db.session.scalars(stmt.order_by(PersonalMemory.importance.desc(), PersonalMemory.id.desc())).all()
@@ -166,6 +177,93 @@ def delete_memory(user_id: int, memory_id: int) -> None:
     db.session.commit()
 
 
+def _key_slug(key: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "_", (key or "").lower()).strip("_")[:80]
+
+
+def _similar_keyed(user_id: int, category: str, key_slug: str) -> PersonalMemory | None:
+    """An active memory of the same category whose key is contained in this one, or the reverse
+    ("learning:generative_ai" for "Completed the Generative AI fundamentals" -> "generative_ai_fundamentals").
+    Only for list-like categories; single facts (name, company) always use the exact key."""
+    if category not in ("learning", "skill", "project", "goal") or len(key_slug) < 2:
+        return None
+    rows = db.session.scalars(select(PersonalMemory).where(
+        PersonalMemory.user_id == user_id, PersonalMemory.category == category,
+        PersonalMemory.is_active.is_(True), PersonalMemory.memory_key.is_not(None))).all()
+    new = f"_{key_slug}_"
+    matches = [m for m in rows if (old := f"_{m.memory_key.split(':', 1)[-1]}_") in new or new in old]
+    return max(matches, key=lambda m: len(m.memory_key)) if len(matches) >= 1 else None
+
+
+def upsert_extracted(user_id: int, category: str, key: str, content: str, title: str | None = None,
+                     confidence: float | None = None, source: str = "chat_auto") -> tuple[PersonalMemory | None, str]:
+    """Save one extracted fact for this user. Returns (memory, action) with action one of
+    created / updated / unchanged / skipped.
+
+    One ACTIVE row per (user, memory_key). A different value for an existing key archives the old row
+    (is_active = false, kept as history: "used to work at ...") and adds the new one in one transaction.
+    """
+    if category not in MEMORY_CATEGORIES or not isinstance(content, str) or not content.strip():
+        return None, "skipped"
+    content = content.strip()[:5000]
+    key_slug = _key_slug(key)
+    if not key_slug:
+        return None, "skipped"
+    full_key = f"{category}:{key_slug}"[:100]
+    title = (title or content).strip()[:200] or content[:200]
+    existing = db.session.scalar(select(PersonalMemory).where(
+        PersonalMemory.user_id == user_id, PersonalMemory.memory_key == full_key, PersonalMemory.is_active.is_(True)))
+    if existing is None:
+        existing = _similar_keyed(user_id, category, key_slug)
+    if existing is None:
+        same = db.session.scalar(select(PersonalMemory).where(
+            PersonalMemory.user_id == user_id, PersonalMemory.is_active.is_(True),
+            func.lower(PersonalMemory.content) == content.lower()).limit(1))
+        if same is not None:  # already saved by hand or via "remember that"
+            return same, "unchanged"
+        mem = PersonalMemory(user_id=user_id, category=category, memory_key=full_key, title=title, content=content,
+                             importance=EXTRACTED_IMPORTANCE.get(category, 3), source=source, confidence=confidence)
+        db.session.add(mem)
+        action = "created"
+    elif existing.content.strip().lower() == content.lower():
+        if confidence is not None and (existing.confidence or 0) < confidence:
+            existing.confidence = confidence
+            db.session.commit()
+        return existing, "unchanged"
+    else:
+        existing.is_active = False  # kept as history
+        db.session.flush()          # frees the (user, key) slot of the partial unique index
+        mem = PersonalMemory(user_id=user_id, category=category, memory_key=existing.memory_key, title=title,
+                             content=content, importance=max(existing.importance, EXTRACTED_IMPORTANCE.get(category, 3)),
+                             tags=existing.tags, source=source, confidence=confidence)
+        db.session.add(mem)
+        action = "updated"
+    try:
+        db.session.commit()
+    except IntegrityError:  # the same fact saved by a concurrent request
+        db.session.rollback()
+        return None, "skipped"
+    return mem, action
+
+
+def memory_name(user_id: int) -> str | None:
+    """The name the user told the assistant in chat (personal_profile:name), if any."""
+    m = db.session.scalar(select(PersonalMemory).where(
+        PersonalMemory.user_id == user_id, PersonalMemory.memory_key == "personal_profile:name",
+        PersonalMemory.is_active.is_(True)))
+    return m.content.strip() if m and len(m.content) <= 120 else None
+
+
+def memories_by_category(user_id: int, categories=None) -> dict[str, list[PersonalMemory]]:
+    stmt = select(PersonalMemory).where(PersonalMemory.user_id == user_id, PersonalMemory.is_active.is_(True))
+    if categories:
+        stmt = stmt.where(PersonalMemory.category.in_(list(categories)))
+    out: dict[str, list[PersonalMemory]] = {}
+    for m in db.session.scalars(stmt.order_by(PersonalMemory.importance.desc(), PersonalMemory.id)).all():
+        out.setdefault(m.category, []).append(m)
+    return out
+
+
 # ---------------------------------------------------------------- retrieval for the chatbot
 
 # Question words must not count as "relevance" ("what do you know about my ..." matched every memory
@@ -183,26 +281,78 @@ def _content_words(text: str) -> set[str]:
     return {w for w in re.findall(r"\w{3,}", (text or "").lower()) if w not in _MEMORY_STOPWORDS}
 
 
-def relevant_memories(user_id: int, message: str, limit: int = MAX_MEMORIES_IN_CONTEXT,
+# Question topic -> memory categories it needs (category routing). "Tell me about myself" needs the
+# whole background; "what am I learning" only learning (+ goals); unrelated questions need none.
+OVERVIEW_RE = re.compile(r"(?i)\b(about (myself|me)|who am i|my (background|profile|details)|introduce me|"
+                         r"summar\w* (of )?(me|my)|what do you (know|remember) about me|everything about me)\b"
+                         r"|\b(enna|ennai|ennoda) pa?thi\b|என்னைப் பற்றி")
+OVERVIEW_CATEGORIES = ("personal_profile", "career", "skill", "project", "learning", "goal", "decision")
+TOPIC_CATEGORIES = [
+    (re.compile(r"(?i)\b(learn\w*|stud(y|ies|ying)|course\w*|topics?|certif\w*|padik\w*)\b"), ("learning", "goal")),
+    (re.compile(r"(?i)\bprojects?\b|\bworking on\b"), ("project", "career")),
+    (re.compile(r"(?i)\b(company|companies|job|work\w*|career|experience|profession|role|designation|office|"
+                r"employer|salary|promotion|interview|resume|cv)\b"), ("career", "personal_profile", "goal")),
+    (re.compile(r"(?i)\b(skills?|technolog\w*|tech stack|stack|expertise|good at)\b"), ("skill",)),
+    (re.compile(r"(?i)\b(goals?|aim|ambition|dream|become|future|long[- ]term)\b"), ("goal",)),
+    (re.compile(r"(?i)\b(my name|where (do|did) i live|my location|my city|where am i from)\b"), ("personal_profile",)),
+    (re.compile(r"(?i)\b(decid\w*|decision)\b"), ("decision",)),
+    (re.compile(r"(?i)\b(prefer\w*)\b"), ("preference",)),
+]
+HISTORY_RE = re.compile(r"(?i)\b(previous\w*|before|earlier|used to|former\w*|past|history|changed|old)\b")
+
+
+def topic_categories(message: str) -> tuple[set[str], bool]:
+    """(categories the question is about, is it an overview question like "tell me about myself")."""
+    if OVERVIEW_RE.search(message or ""):
+        return set(OVERVIEW_CATEGORIES), True
+    cats: set[str] = set()
+    for pattern, categories in TOPIC_CATEGORIES:
+        if pattern.search(message or ""):
+            cats.update(categories)
+    return cats, False
+
+
+def relevant_memories(user_id: int, message: str, limit: int | None = None,
                       include_important: bool = True) -> list[PersonalMemory]:
+    """Memories relevant to this question (this user only): the categories the question is about plus
+    keyword overlap ("help me with Angular" -> memories mentioning Angular). Unrelated preferences are handled by
+    _preferences_context. With no topic and no overlap, only important memories (when include_important)."""
     rows = db.session.scalars(select(PersonalMemory).where(PersonalMemory.user_id == user_id,
                                                            PersonalMemory.is_active.is_(True))).all()
+    cats, overview = topic_categories(message)
+    limit = limit or (MAX_MEMORIES_OVERVIEW if overview else MAX_MEMORIES_IN_CONTEXT)
     words = _content_words(message)
     scored = []
     for m in rows:
         overlap = len(words & _content_words(f"{m.title} {m.content} {' '.join(m.tags or [])} {m.category}"))
-        score = overlap * 2 + m.importance
-        if overlap or (include_important and m.importance >= 4):
-            scored.append((score, m.id, m))
+        in_topic = m.category in cats
+        if m.category == "preference" and not in_topic and not overlap:
+            continue  # unrelated preferences only via _preferences_context (style preferences)
+        if overlap or in_topic or (include_important and not cats and m.importance >= 4):
+            scored.append((overlap * 3 + (4 if in_topic else 0) + m.importance, m.id, m))
     scored.sort(key=lambda x: (-x[0], -x[1]))
     return [m for _, _, m in scored[:limit]]
+
+
+def memory_history(user_id: int, message: str) -> list[PersonalMemory]:
+    """Archived (superseded) versions of keyed facts, only when the question asks about the past."""
+    cats, overview = topic_categories(message)
+    if not HISTORY_RE.search(message or "") or not cats:
+        return []
+    return db.session.scalars(select(PersonalMemory).where(
+        PersonalMemory.user_id == user_id, PersonalMemory.is_active.is_(False),
+        PersonalMemory.memory_key.is_not(None), PersonalMemory.category.in_(list(cats)))
+        .order_by(PersonalMemory.updated_at.desc()).limit(MAX_HISTORY_IN_CONTEXT)).all()
 
 
 def _profile_context(user_id: int, message: str, intent: str = "PERSONAL_MEMORY_QUERY") -> str:
     user = db.session.get(User, user_id)
     p = db.session.scalar(select(UserProfile).where(UserProfile.user_id == user_id))
     lines = []
-    if user and user.name and user.name != "Default User":
+    chat_name = memory_name(user_id)
+    if chat_name:
+        lines.append(f"Name: {chat_name}")
+    elif user and user.name and user.name != "Default User":
         lines.append(f"Name: {user.name}")
     if p:
         for label, val in (("Full name", p.full_name), ("Occupation", p.occupation), ("Career", p.career_summary),
@@ -218,15 +368,50 @@ def _profile_context(user_id: int, message: str, intent: str = "PERSONAL_MEMORY_
     # For open-ended chat only memories related to the question are added (no unrelated memory injection).
     mems = relevant_memories(user_id, message, include_important=intent != "GENERAL_CHAT")
     if mems:
-        lines.append("Saved personal memories:")
-        lines += [f"- [{m.category}] {m.title}: {m.content[:300]}" for m in mems]
+        lines.append("Saved personal memories (current):")
+        lines += [f"- [{m.category}] {m.title}: {m.content[:300]}" for m in mems if m.memory_key != "personal_profile:name"]
+    history = memory_history(user_id, message)
+    if history:
+        lines.append("Earlier facts that are NO LONGER current (history; mention only if asked about the past):")
+        lines += [f"- [{m.category}] {m.content[:200]} (until {m.updated_at:%d %b %Y})" for m in history]
     if not lines:
         return ""
-    return "CONTEXT – user profile & personal memories (user-provided, use naturally, don't recite):\n" + "\n".join(lines)
+    return ("CONTEXT – user profile & personal memories (stored in the database from what the user told you; "
+            "use the relevant ones naturally, don't recite everything, never add details that are not here):\n"
+            + "\n".join(lines))
+
+
+# Preferences about HOW to answer (apply to every reply). Others ("I prefer morning study") are ordinary
+# memories, used only when the question is about them.
+STYLE_PREFERENCE_RE = re.compile(
+    r"(?i)\b(explain\w*|explanation\w*|answer\w*|repl(y|ies)|respond\w*|response\w*|english|tamil|tanglish|"
+    r"language|examples?|step[- ]by[- ]step|simple|short|brief|concise|detail\w*|tone|format\w*|bullet\w*|"
+    r"code|hands[- ]on|practical|motivat\w*|encourag\w*|jargon|schedule information|unrelated answers?)\b")
+
+
+def _preferences_context(user_id: int, message: str, intent: str) -> str:
+    """The user's standing preferences for HOW to answer (style), for every AI-phrased reply."""
+    rows = [m for m in db.session.scalars(select(PersonalMemory).where(
+        PersonalMemory.user_id == user_id, PersonalMemory.category == "preference",
+        PersonalMemory.is_active.is_(True)).order_by(PersonalMemory.importance.desc(), PersonalMemory.id)).all()
+        if STYLE_PREFERENCE_RE.search(f"{m.title} {m.content}")][:10]
+    if not rows:
+        return ""
+    return ("CONTEXT – the user's standing preferences for how you answer (follow them; do not mention them):\n"
+            + "\n".join(f"- {m.content[:200]}" for m in rows))
 
 
 register_context_provider(_profile_context, {"GENERAL_CHAT", "PERSONAL_MEMORY_QUERY", "PROFILE_QUERY",
                                              "MEMORY_SAVE", "LEARNING_PROGRESS"})
+
+
+def _register_preferences_provider() -> None:
+    from .intent_service import INTENTS
+
+    register_context_provider(_preferences_context, set(INTENTS) | {"CONFIRMATION"})
+
+
+_register_preferences_provider()
 
 
 # ---------------------------------------------------------------- chat intents

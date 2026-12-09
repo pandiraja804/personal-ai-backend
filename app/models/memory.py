@@ -1,16 +1,24 @@
-from sqlalchemy import JSON, Boolean, CheckConstraint, ForeignKey, Index, Integer, String, Text
+from sqlalchemy import JSON, Boolean, CheckConstraint, Float, ForeignKey, Index, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from .base import TimestampMixin, db, in_check, ser
 
+# personal_profile .. decision map to PERSONAL_PROFILE, CAREER, TECHNICAL_SKILLS (skill), PROJECTS, LEARNING,
+# GOALS, PREFERENCES, IMPORTANT_DECISIONS; interest / important_info / other are the original extra categories.
 MEMORY_CATEGORIES = (
-    "preference", "career", "skill", "interest", "goal", "learning", "important_info", "other",
+    "personal_profile", "career", "skill", "project", "learning", "goal", "preference", "decision",
+    "interest", "important_info", "other",
 )
-MEMORY_SOURCES = ("user", "chat_confirmed")
+# user: written on the Personal Memory page / API; chat_confirmed: "remember that ..." in chat;
+# chat_auto: extracted automatically from a chat message (app/services/memory_extraction.py).
+MEMORY_SOURCES = ("user", "chat_confirmed", "chat_auto")
 
 
 class PersonalMemory(TimestampMixin, db.Model):
-    """User-controlled long-term facts. Only created explicitly (API or confirmed chat request).
+    """Long-term facts about the user: written by the user, saved on request in chat, or extracted from chat.
+
+    `memory_key` identifies an extracted fact ("career:company"): at most one ACTIVE row per (user, key);
+    when the fact changes, the old row is kept inactive as history and a new active row is added.
 
     Designed so that a future vector store (e.g. ChromaDB) can index rows by `id` without schema changes.
     """
@@ -33,10 +41,13 @@ class PersonalMemory(TimestampMixin, db.Model):
     tags: Mapped[list | None] = mapped_column(JSON)
     source: Mapped[str] = mapped_column(String(20), default="user", nullable=False)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    memory_key: Mapped[str | None] = mapped_column(String(100))
+    confidence: Mapped[float | None] = mapped_column(Float)
 
     def to_dict(self):
         return {
             "id": self.id, "category": self.category, "title": self.title, "content": self.content,
             "importance": self.importance, "tags": self.tags or [], "source": self.source,
-            "is_active": self.is_active, "created_at": ser(self.created_at), "updated_at": ser(self.updated_at),
+            "is_active": self.is_active, "memory_key": self.memory_key, "confidence": self.confidence,
+            "created_at": ser(self.created_at), "updated_at": ser(self.updated_at),
         }

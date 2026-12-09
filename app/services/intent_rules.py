@@ -71,6 +71,8 @@ RULES: list[IntentRule] = [
     IntentRule("PROFILE_QUERY", [NAME_QUESTION,
                                  r"\btell me about (myself|me)\b|\bwhat do i do\b|\babout my profile\b|\bmy profile\b",
                                  r"\bmy (current )?(profession|job|occupation|role|career|designation|skills?|interests?)\b",
+                                 r"\b(which|what) projects? (am i|do i|have i|did i)\b|\bmy (current )?projects?\b"
+                                 r"|\bwhere do i work\b|\bmy (company|employer|experience|background)\b",
                                  r"\b(enna|ennai|ennoda) pa?thi sollu\b|என்னைப் பற்றி"],
                negative=[r"\b(change|update|edit) my (name|profile)\b",
                          # advice about their career/skills is a general question, not a profile lookup
@@ -199,6 +201,7 @@ RULES: list[IntentRule] = [
     IntentRule("LEARNING_PROGRESS", [r"\bwhat should i (learn|study)\b|\bwhat (did|have) i (learn|learnt|learned|study|studied)\b",
                                      r"\blearning (progress|status|summary|history|time|report)\b|\bmy learning\b|\bstudy progress\b",
                                      r"\bwhat am i (learning|studying)\b|\btopics?\b.*\b(completed|covered|learn\w*)\b",
+                                     r"\bwhat\b.*\bam i (currently )?(learning|studying)\b",
                                      r"\bwhat should i learn next\b|\bstudy plan\b|\bplan (for|my) (study|studies|learning)\b",
                                      r"\b(time|hours) (did i )?(spen[dt]|spent)( on)? learning\b|\bhow much .*(learn|stud)\w*\b",
                                      r"\benna padikk?anum\b|\benna kathukk?anum\b"],

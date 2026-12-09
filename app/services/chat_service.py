@@ -4,6 +4,7 @@ Flow for each user message:
   1. persist the user message
   2. resolve a pending confirmation (yes/no) if one exists
   3. classify intent (AI, keyword fallback)
+  3b. extract durable personal facts into long-term memory (memory_extraction.py; PostgreSQL)
   4. dispatch to the intent handler, which reads/writes the DB through validated services
      and returns FACTS (never lets the model invent data)
   5. ask the model to phrase a reply from those facts + personal context + history
@@ -57,6 +58,23 @@ CONTEXT_PROVIDERS: list[tuple[Callable[[int, str, str], str], frozenset]] = []
 
 # Intents answered by rule-based text (no user data) vs. database-backed answers; used for `response_source`.
 RULE_INTENTS = {"GREETING", "SMALL_TALK", "MOTIVATION", "FOCUS_HELP", "APP_HELP"}
+# Intents that manage memories themselves (explicit save / forget): no automatic extraction on top.
+NO_EXTRACTION_INTENTS = {"MEMORY_SAVE", "MEMORY_FORGET"}
+# A statement that only shares personal facts is answered as a memory acknowledgement when the keyword
+# classifier mapped it to one of these intents: intent -> memory categories that must have been saved
+# (None = any). Questions ("What are my skills?") are never rerouted.
+MEMORY_STATEMENT_INTENTS = {"ACTIVITY_COMPLETE": {"learning"}, "DAILY_GOALS": {"goal"},
+                            "PROFILE_QUERY": None, "LEARNING_PROGRESS": None}
+
+
+def _is_memory_statement(intent: str, message: str, saved: list[dict]) -> bool:
+    if intent not in MEMORY_STATEMENT_INTENTS or "?" in message:
+        return False
+    from .memory_extraction import is_question
+    if is_question(message):
+        return False
+    needed = MEMORY_STATEMENT_INTENTS[intent]
+    return needed is None or any(m["category"] in needed for m in saved)
 
 
 def register_context_provider(fn: Callable[[int, str, str], str], intents) -> None:
@@ -237,6 +255,7 @@ def handle_message(user_id: int, message, session_id: int | None = None) -> dict
 
     result: HandlerResult | None = None
     classification = None
+    memory_saved: list[dict] = []
     for hook in CONFIRMATION_HOOK:
         result = hook(user_id, session.id, message, language)
         if result is not None:
@@ -251,10 +270,19 @@ def handle_message(user_id: int, message, session_id: int | None = None) -> dict
             classification = intent_service.classify(message)
             classification = conversation_context.apply_followup(message, classification, prev_context)
             classification["message_id"] = user_msg.id  # lets recall handlers skip the message being answered
+            if classification["intent"] not in NO_EXTRACTION_INTENTS:
+                from .memory_extraction import extract_and_store
+                memory_saved = extract_and_store(user_id, message)
+            if memory_saved and _is_memory_statement(classification["intent"], message, memory_saved):
+                # "I completed my ML course" / "My goal is to become an AI engineer" / "My skills are ..." are
+                # facts about the user (saved above), not a check-in, a daily-goal query or a profile question.
+                classification["intent"] = "GENERAL_CHAT"
             handler = INTENT_HANDLERS.get(classification["intent"], INTENT_HANDLERS["GENERAL_CHAT"])
             result = handler(user_id, session.id, message, classification, language)
 
     user_msg.intent = classification["intent"]
+    if memory_saved:
+        _acknowledge_memory(result, classification["intent"], memory_saved)
     if classification.get("entities", {}).get("greeting") and result.fallback_reply and not result.direct_reply:
         # "hi, what is my name?" -> answer the question, keep the greeting
         from .personal_assistant_service import known_name
@@ -290,7 +318,7 @@ def handle_message(user_id: int, message, session_id: int | None = None) -> dict
     #   offline_limited - the question needed AI, which is unavailable (the only case for an "AI unavailable" warning)
     if used_ai:
         response_source = "ai"
-    elif intent == "GENERAL_CHAT" or (result.data or {}).get("offline_supported") is False:
+    elif (intent == "GENERAL_CHAT" and not memory_saved) or (result.data or {}).get("offline_supported") is False:
         response_source = "offline_limited"
     elif intent in RULE_INTENTS:
         response_source = "rules"
@@ -319,6 +347,21 @@ def handle_message(user_id: int, message, session_id: int | None = None) -> dict
         "ai_fallback_used": bool(ai_error),
         "response_source": response_source,
     }
+
+
+def _acknowledge_memory(result: HandlerResult, intent: str, saved: list[dict]) -> None:
+    """Tell the model (and the offline reply) what was just stored, so the answer confirms it once."""
+    lines = [f"- {m['content']}" + (" (updated)" if m["action"] == "updated" else "") for m in saved]
+    result.data = {**(result.data or {}), "memory_saved": saved}
+    note = "SAVED to the user's long-term Personal Memory from this message:\n" + "\n".join(lines)
+    result.facts = f"{result.facts}\n\n{note}" if result.facts else note
+    ack = ("Briefly confirm (one short sentence) that you have saved these details to their Personal Memory; "
+           "do not list them all back. If the message also asks something, answer that too.")
+    result.extra_instructions = f"{result.extra_instructions} {ack}" if result.extra_instructions else ack
+    if intent == "GENERAL_CHAT":  # pure "about me" statement: the offline reply confirms the save
+        result.fallback_reply = ("Thanks for sharing! I've saved this to your Personal Memory:\n"
+                                 + "\n".join(f"• {m['content']}" for m in saved))
+        result.data.pop("offline_supported", None)
 
 
 def _handle_compound(user_id: int, session_id: int, parts: list[str], language: str,

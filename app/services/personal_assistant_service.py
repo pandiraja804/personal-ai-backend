@@ -28,10 +28,14 @@ LEARNING_WORDS = re.compile(r"(?i)\b(learn\w*|stud\w*|course|tutorial|practi[cs]
 # ---------------------------------------------------------------- shared helpers
 
 def known_name(user_id: int) -> str | None:
-    """The user's name from the profile (full_name) or account; None if it was never provided."""
+    """The user's name: profile full_name, else the name they told the assistant in chat, else the account
+    name; None if it was never provided."""
     profile = memory_service.get_profile(user_id)
     if profile.full_name:
         return profile.full_name
+    chat_name = memory_service.memory_name(user_id)
+    if chat_name:
+        return chat_name
     user = db.session.get(User, user_id)
     if user and user.name and user.name != "Default User":  # auto-created placeholder is not a real name
         return user.name
@@ -137,13 +141,23 @@ def _small_talk(user_id, session_id, message, cls, language):
 # ---------------------------------------------------------------- profile
 
 def _profile_facts(user_id: int) -> dict:
+    """Profile fields + long-term memories (PostgreSQL), grouped the way the profile answers use them."""
     p = memory_service.get_profile(user_id)
-    career = [m["content"] for m in memory_service.list_memories(user_id, "career")]
-    skills_mem = [m["content"] for m in memory_service.list_memories(user_id, "skill")]
+    mem = memory_service.memories_by_category(user_id)
+
+    def contents(cat, skip_key=None):
+        return [m.content for m in mem.get(cat, []) if m.memory_key != skip_key]
+
+    skills = list(p.skills or [])
+    skills += [m.title if m.memory_key else m.content for m in mem.get("skill", [])
+               if (m.title if m.memory_key else m.content) not in skills]
     return {"name": known_name(user_id), "occupation": p.occupation, "career_summary": p.career_summary,
-            "bio": p.bio, "skills": (p.skills or []) + skills_mem, "interests": p.interests or [],
+            "bio": p.bio, "skills": skills, "interests": p.interests or [],
             "personal_goals": p.personal_goals or [], "learning_interests": p.learning_interests or [],
-            "career_memories": career}
+            "career_memories": contents("career"),
+            "about_memories": contents("personal_profile", skip_key="personal_profile:name"),
+            "project_memories": contents("project"), "learning_memories": contents("learning"),
+            "goal_memories": contents("goal"), "decision_memories": contents("decision")}
 
 
 _MISSING_NAME = ("I don't know your name yet. You can add it in your profile (Personal Memory → Profile) "
@@ -159,9 +173,18 @@ def _profile(user_id, session_id, message, cls, language):
     asks_job = bool(re.search(r"profession|job|occupation|role|career|designation|what do i do|work as", q))
     asks_skills = bool(re.search(r"skill", q))
     asks_interests = bool(re.search(r"interest", q))
+    asks_projects = bool(re.search(r"\bprojects?\b", q))
+    overview = bool(memory_service.OVERVIEW_RE.search(q)) and not asks_identity
 
-    if asks_identity:  # "who am I?" -> identity only (no skills/goals/schedule)
-        reply = f"You are {f['name']}." if f["name"] else _MISSING_NAME
+    if asks_identity:  # "who am I?" -> identity (name + role/company), no skills/goals/schedule
+        if f["name"]:
+            reply = " ".join([f"You are {f['name']}."] + f["career_memories"][:2])
+        else:
+            reply = _MISSING_NAME
+    elif asks_projects:
+        items = f["project_memories"]
+        reply = ("Your projects:\n" + "\n".join(f"• {x}" for x in items) if items else
+                 "I don't have any of your projects saved yet. Tell me about them and I'll remember.")
     elif asks_name:
         reply = f"Your name is {f['name']}." if f["name"] else _MISSING_NAME
     elif asks_job:
@@ -169,7 +192,7 @@ def _profile(user_id, session_id, message, cls, language):
             parts = [f"Your current profession is {f['occupation']}."] if f["occupation"] else []
             if f["career_summary"]:
                 parts.append(f["career_summary"])
-            parts += f["career_memories"][:3]
+            parts += f["career_memories"]
             reply = " ".join(parts)
         else:
             reply = ("I don't have your profession saved yet. You can add it in your profile "
@@ -190,15 +213,23 @@ def _profile(user_id, session_id, message, cls, language):
             lines.append(f"Career: {f['career_summary']}")
         if f["bio"]:
             lines.append(f"About you: {f['bio']}")
+        lines += f["about_memories"] + f["career_memories"]
         for label, key in (("Skills", "skills"), ("Interests", "interests"), ("Goals", "personal_goals"),
                            ("Learning interests", "learning_interests")):
             if f[key]:
                 lines.append(f"{label}: {', '.join(f[key])}.")
+        for label, key in (("Projects", "project_memories"), ("Learning", "learning_memories"),
+                           ("Goals", "goal_memories"), ("Decisions", "decision_memories")):
+            if f[key]:
+                lines.append(f"{label}: " + " ".join(f[key]))
         reply = "\n".join(lines) if lines else (
             "I don't have any profile details about you yet. Fill in your profile (Personal Memory → Profile) "
             "or tell me \"remember that ...\" and I'll use it in future answers.")
-    return HandlerResult(facts="User profile data (use only this; say honestly what is missing):\n" + reply,
-                         fallback_reply=reply, data={"profile": f})
+    extra = ("Describe the user to themselves in a warm, natural paragraph using ONLY these facts "
+             "(you may group them; do not invent anything)." if overview else None)
+    return HandlerResult(facts="User profile data from their saved profile and Personal Memory (use only this; "
+                               "say honestly what is missing):\n" + reply,
+                         fallback_reply=reply, data={"profile": f}, extra_instructions=extra)
 
 
 # ---------------------------------------------------------------- motivation & focus (no schedule injection)
@@ -302,7 +333,7 @@ def _learning(user_id, session_id, message, cls, language):
         return HandlerResult(facts=reply, fallback_reply=reply,
                              data={"date": d.isoformat(), "learning_logs": [r.to_dict() for r in rows]})
 
-    if re.search(r"topics?.*(completed|covered|learn\w*)|completed .*topics?", q):
+    if re.search(r"topics?.*\b(completed|covered|learnt|learned)\b|completed .*topics?", q):
         items = _learning_items(user_id, today - timedelta(days=60), today, only_completed=True)
         if items:
             reply = "Learning sessions you've marked completed:\n" + "\n".join(
@@ -353,7 +384,7 @@ def _learning(user_id, session_id, message, cls, language):
     d = explicit or today
     planned = [i for i in schedule_service.items_for_date(user_id, d)
                if LEARNING_WORDS.search(i.activity) or activity_service.keyword_classify(i.activity)[0] == "learning"]
-    mem = [m["content"] for m in memory_service.list_memories(user_id, "learning")]
+    mem = [m["content"] for m in memory_service.list_memories(user_id, "learning")][:15]
     label = "today" if d == today else f"on {d:%A, %d %b %Y}"
     lines = []
     if planned:
@@ -362,7 +393,7 @@ def _learning(user_id, session_id, message, cls, language):
     if interests:
         lines.append(f"Your learning interests: {', '.join(interests)}.")
     if mem:
-        lines.append("Saved learning notes: " + "; ".join(mem[:3]))
+        lines.append("From your Personal Memory:\n" + "\n".join(f"• {x}" for x in mem))
     reply = "\n".join(lines) if lines else (
         f"There are no learning sessions in your schedule {label}, and you haven't saved any learning interests. "
         "Add learning interests to your profile and I can suggest what to study.")
@@ -385,9 +416,11 @@ APP_HELP_TOPICS = [
      "incomplete planned tasks, schedule adherence and trends (daily, weekly, monthly). Measured numbers are shown "
      "separately from suggestions. Open it from the sidebar: Productivity."),
     (r"personal memory|memory|profile", "Personal Memory",
-     "Personal Memory stores your profile (name, profession, skills, interests, goals) and facts you choose to save. "
-     "Nothing from normal chat is saved automatically — only what you add there or explicitly ask me to remember. "
-     "You can edit or delete any memory. Open it from the sidebar: Personal Memory."),
+     "Personal Memory stores your profile and long-term facts about you: your background, career, skills, "
+     "projects, learning, goals and preferences. When you tell me something important about yourself in chat, "
+     "I save it there automatically (questions and casual chat are not saved), and you can also add facts "
+     "yourself or say \"remember that ...\". You can view, search, edit or delete any memory. Open it from "
+     "the sidebar: Personal Memory."),
     (r"schedule assistant", "Schedule Assistant",
      "The Schedule Assistant answers questions about your plan — what's now, what's next, today's or tomorrow's "
      "plan — and can change entries for you after you confirm. Open it from the sidebar: Schedule Assistant."),
