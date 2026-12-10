@@ -19,10 +19,23 @@ from .chat_service import CONFIRMATION_HOOK, HandlerResult, register_intent
 
 PENDING_TTL_MINUTES = 15
 
-_YES = re.compile(r"^\s*(yes|y|yeah|yep|ok|okay|sure|confirm(ed)?|do it|go ahead|apply|proceed|haan|aama|aamaa|"
-                  r"ama|seri|sari|correct|yes please|ok pannu|pannu)\b[\s.!]*$", re.I)
-_NO = re.compile(r"^\s*(no|n|nope|cancel|don'?t|do not|stop|vendam|venam|illa|illai|leave it|never ?mind)\b[\s.!]*$",
-                 re.I)
+# Replies to "Shall I apply this change? (yes / no)". Same vocabulary the web chat used to understand
+# locally (English, Tamil, Tanglish), so moving that logic to the backend changes nothing for the user.
+_YES = re.compile(r"^\s*(yes|y|yeah|yea|yep|yup|ok|okay|k|sure|confirm(ed)?|save( it)?|do it|go ahead|apply( it)?|"
+                  r"proceed|please do|change it|update it|move it|add it|correct|right|haan|aama|aamaa|ama|"
+                  r"seri|sari|ok pannu|pannu|pannunga|yes please|sure thing|of course|absolutely)"
+                  r"(\s+please)?[\s.!]*$", re.I)
+_NO = re.compile(r"^\s*(no|n|nope|nah|cancel( it)?|cancel that|don'?t|do not|dont do it|stop|vendam|venam|venaam|illa|"
+                 r"illai|leave it|never ?mind|keep it|keep (it )?as it is|forget it|not now|skip( it)?|no thanks|"
+                 r"no thank you)[\s.!]*$", re.I)
+
+
+def is_yes(message: str) -> bool:
+    return bool(_YES.match(message or ""))
+
+
+def is_no(message: str) -> bool:
+    return bool(_NO.match(message or ""))
 
 
 # ---------------------------------------------------------------- read-side helpers
@@ -288,7 +301,46 @@ def _entity_date(cls) -> date | None:
 # ---------------------------------------------------------------- schedule changes via chat
 
 def _words(s: str) -> set[str]:
-    return {w for w in re.findall(r"[a-z0-9]{3,}", (s or "").lower())}
+    # "meetings" matches "Meeting", "classes" matches "class"
+    return {re.sub(r"(?<=[a-z]{3})(es|s)$", "", w) if len(w) > 4 else w
+            for w in re.findall(r"[a-z0-9]{3,}", (s or "").lower())}
+
+
+_ALL_RE = re.compile(r"(?i)\b(all|both|every|everything|ellam|ellaam|rendum)\b")
+
+
+def _shifted(item: ScheduleItem, minutes: int) -> dict:
+    """New start/end for a relative move; ValidationError when it would leave the day."""
+    start = datetime.combine(item.schedule_date, item.start_time) + timedelta(minutes=minutes)
+    end = datetime.combine(item.schedule_date, item.end_time) + timedelta(minutes=minutes)
+    if start.date() != item.schedule_date or end.date() != item.schedule_date or end.time() <= start.time():
+        raise ValidationError(f"moving '{item.activity}' by {abs(minutes)} minutes would push it outside the day")
+    return {"new_start_time": start.strftime("%H:%M"), "new_end_time": end.strftime("%H:%M")}
+
+
+def _supersede_pending(user_id: int) -> None:
+    for old in db.session.scalars(select(PendingAction).where(PendingAction.user_id == user_id,
+                                                              PendingAction.status == "pending")):
+        old.status, old.resolved_at = "cancelled", utcnow_naive()
+
+
+def _store_action(user_id: int, session_id: int | None, payload: dict, summary: str) -> PendingAction:
+    _supersede_pending(user_id)
+    action = PendingAction(user_id=user_id, session_id=session_id, action_type="schedule_change", payload=payload,
+                           summary=summary[:500], expires_at=utcnow_naive() + timedelta(minutes=PENDING_TTL_MINUTES))
+    db.session.add(action)
+    db.session.commit()
+    return action
+
+
+def propose_cancel_many(user_id: int, session_id: int | None, items: list[ScheduleItem]) -> dict:
+    """One confirmation for cancelling several entries ("cancel all my meetings today")."""
+    d = items[0].schedule_date
+    details = [f"{fmt_time_12h(i.start_time)} – {fmt_time_12h(i.end_time)} · {i.activity}" for i in items]
+    summary = f"Cancel {len(items)} activities on {d:%d %b}: " + "; ".join(details)
+    action = _store_action(user_id, session_id, {"operation": "cancel_many", "item_ids": [i.id for i in items],
+                                                 "reason": "Cancelled in chat"}, summary)
+    return {"status": "pending_confirmation", "action": action.to_dict(), "warnings": [], "details": details}
 
 
 def find_target_items(user_id: int, d: date, activity_hint: str | None, time_hint: str | None) -> list[ScheduleItem]:
@@ -319,27 +371,44 @@ def find_target_items(user_id: int, d: date, activity_hint: str | None, time_hin
     return [i for s, i in scored if s == best]
 
 
-def propose_change(user_id: int, session_id: int | None, entities: dict, message: str = "") -> dict:
-    """Validate and store a pending change. Returns {status, ...}; never modifies the schedule."""
+def wants_cancel(message: str, entities: dict) -> bool:
+    return bool(re.search(r"\b(cancel|remove|delete|drop|clear|vendam|venam|venaam|thookidu|thookunga)\b",
+                          (message or "").lower())) and not any(
+        entities.get(k) for k in ("new_start_time", "new_end_time", "new_date", "new_activity", "shift_minutes"))
+
+
+def propose_change(user_id: int, session_id: int | None, entities: dict, message: str = "",
+                   item_id: int | None = None, cancel: bool | None = None) -> dict:
+    """Validate and store a pending change. Returns {status, ...}; never modifies the schedule.
+    item_id: the entry was already chosen (answer to "which one?" or an adjustment of a pending change).
+    cancel: force the operation (None = decide from the message)."""
     d = None
     if entities.get("date"):
         d = parse_date(entities["date"])
     d = d or today_local()
-    candidates = find_target_items(user_id, d, entities.get("activity"), entities.get("time"))
-    if not candidates and entities.get("window_start") and entities.get("window_end"):
-        # "cancel my evening activity": no name given -> the entries in that part of the day
-        candidates = schedule_service.items_overlapping(user_id, d, parse_time(entities["window_start"]),
-                                                        parse_time(entities["window_end"]))
+    cancelling = wants_cancel(message, entities) if cancel is None else cancel
+    if item_id is not None:
+        candidates = [schedule_service.get_item(user_id, item_id)]
+        d = candidates[0].schedule_date
+    else:
+        candidates = find_target_items(user_id, d, entities.get("activity"), entities.get("time"))
+        if not candidates and entities.get("window_start") and entities.get("window_end"):
+            # "cancel my evening activity": no name given -> the entries in that part of the day
+            candidates = schedule_service.items_overlapping(user_id, d, parse_time(entities["window_start"]),
+                                                            parse_time(entities["window_end"]))
+    candidates = [c for c in candidates if c.status != "cancelled"]
     if not candidates:
         items = schedule_service.items_for_date(user_id, d)
         return {"status": "not_found", "date": d.isoformat(), "available": [i.to_dict(False) for i in items]}
     if len(candidates) > 1:
+        if cancelling and _ALL_RE.search(message or ""):  # "cancel all my meetings today"
+            return propose_cancel_many(user_id, session_id, candidates)
         return {"status": "ambiguous", "date": d.isoformat(), "candidates": [i.to_dict(False) for i in candidates]}
     item = candidates[0]
 
-    wants_cancel = bool(re.search(r"\b(cancel|remove|delete|drop)\b", message.lower())) and not any(
-        entities.get(k) for k in ("new_start_time", "new_end_time", "new_date", "new_activity"))
-    if wants_cancel:
+    if entities.get("shift_minutes") and not cancelling:
+        entities = {**entities, **_shifted(item, int(entities["shift_minutes"]))}
+    if cancelling:
         payload = {"operation": "cancel", "item_id": item.id, "reason": entities.get("reason")}
         summary = f"Cancel '{item.activity}' ({fmt_time_12h(item.start_time)}-{fmt_time_12h(item.end_time)}) on {item.schedule_date:%d %b}"
         warnings: list[str] = []
@@ -373,14 +442,7 @@ def propose_change(user_id: int, session_id: int | None, entities: dict, message
             summary += f", renamed to '{new['activity']}'"
         warnings = _overlaps_for(user_id, item, new)
 
-    # supersede older pending actions
-    for old in db.session.scalars(select(PendingAction).where(PendingAction.user_id == user_id,
-                                                              PendingAction.status == "pending")):
-        old.status, old.resolved_at = "cancelled", utcnow_naive()
-    action = PendingAction(user_id=user_id, session_id=session_id, action_type="schedule_change", payload=payload,
-                           summary=summary[:500], expires_at=utcnow_naive() + timedelta(minutes=PENDING_TTL_MINUTES))
-    db.session.add(action)
-    db.session.commit()
+    action = _store_action(user_id, session_id, payload, summary)  # supersedes older pending actions
     return {"status": "pending_confirmation", "action": action.to_dict(), "warnings": warnings}
 
 
@@ -436,7 +498,26 @@ def confirm_action(user_id: int, action_id: int) -> dict:
             raise
         action.status, action.resolved_at = "confirmed", utcnow_naive()
         db.session.commit()
-        return {"action": action.to_dict(), "item": item.to_dict(), "warnings": warnings}
+        return {"action": action.to_dict(), "item": item.to_dict(), "warnings": warnings,
+                "updated_day": _day_items(user_id, item.schedule_date)}
+    if p["operation"] == "cancel_many":
+        cancelled, failed = [], []
+        for iid in p["item_ids"]:
+            try:
+                it = schedule_service.get_item(user_id, iid)
+                if it.status == "cancelled":
+                    raise ConflictError(f"'{it.activity}' is already cancelled.")
+                cancelled.append(schedule_service.delete_item(user_id, iid, p.get("reason") or "Cancelled in chat",
+                                                              source="chat").to_dict())
+            except AppError as exc:
+                db.session.rollback()
+                failed.append({"item_id": iid, "error": exc.message})
+        action = db.session.get(PendingAction, action_id)
+        action.status, action.resolved_at = "confirmed", utcnow_naive()
+        db.session.commit()
+        d = parse_date(cancelled[0]["date"]) if cancelled else None
+        return {"action": action.to_dict(), "items": cancelled, "failed": failed, "warnings": [],
+                "updated_day": _day_items(user_id, d) if d else None}
     item = schedule_service.get_item(user_id, p["item_id"])
     if p["operation"] == "update" and item.version != p.get("expected_version"):
         action.status, action.resolved_at = "cancelled", utcnow_naive()
@@ -450,7 +531,13 @@ def confirm_action(user_id: int, action_id: int) -> dict:
         item, warnings = schedule_service.update_item(user_id, item.id, p["changes"], reason, source="chat")
     action.status, action.resolved_at = "confirmed", utcnow_naive()
     db.session.commit()
-    return {"action": action.to_dict(), "item": item.to_dict(), "warnings": warnings}
+    return {"action": action.to_dict(), "item": item.to_dict(), "warnings": warnings,
+            "updated_day": _day_items(user_id, item.schedule_date)}
+
+
+def _day_items(user_id: int, d: date) -> dict:
+    """The day's schedule after a confirmed change, so the chat can show the result."""
+    return {"date": d.isoformat(), "items": [i.to_dict(False) for i in schedule_service.items_for_date(user_id, d)]}
 
 
 def cancel_action(user_id: int, action_id: int) -> dict:
@@ -463,28 +550,88 @@ def cancel_action(user_id: int, action_id: int) -> dict:
 @register_intent("SCHEDULE_UPDATE")
 def _schedule_update(user_id, session_id, message, cls, language):
     ent = cls.get("entities", {})
+    bad = _time_problem(ent)
+    if bad:
+        return bad
+    cancelling = wants_cancel(message, ent)
     try:
-        res = propose_change(user_id, session_id, ent, message)
+        res = propose_change(user_id, session_id, ent, message, cancel=cancelling)
     except ValidationError as exc:
-        msg = f"I can't make that change: {exc.message}"
-        return HandlerResult(facts=f"The requested change is INVALID and was NOT applied: {exc.message}",
-                             fallback_reply=msg, data={"status": "invalid", "error": exc.message})
+        return _invalid_change(exc)
+    return _proposal_reply(user_id, res, ent, cancelling)
+
+
+_CHANGE_KEYS = ("new_start_time", "new_end_time", "new_date", "new_activity", "shift_minutes", "reason")
+
+
+def _time_problem(ent: dict) -> HandlerResult | None:
+    """"Move gym to 25 PM": report the unreadable time instead of guessing or ignoring it."""
+    errs = ent.get("time_errors") or []
+    if not errs:
+        return None
+    parts = "; ".join(f"'{e['raw']}' ({e['reason']})" for e in errs)
+    msg = f"I couldn't read {parts} as a time. Nothing was changed. Please use a time like 7 PM or 19:00."
+    return HandlerResult(facts=msg, fallback_reply=msg, data={"status": "invalid_time", "time_errors": errs})
+
+
+def _invalid_change(exc: AppError) -> HandlerResult:
+    msg = f"I can't make that change: {exc.message}"
+    return HandlerResult(facts=f"The requested change is INVALID and was NOT applied: {exc.message}",
+                         fallback_reply=msg, data={"status": "invalid", "error": exc.message})
+
+
+def _option(i: dict) -> dict:
+    st, et = parse_time(i["start_time"]), parse_time(i["end_time"])
+    return {"id": i["id"], "activity": i["activity"], "start_time": st.strftime("%H:%M"),
+            "end_time": et.strftime("%H:%M"), "label": f"{fmt_time_12h(st)} {i['activity']}"}
+
+
+def _clarify_data(res: dict, items: list[dict], clarify: dict) -> dict:
+    """Structured "which one?" question: the options become chips in the chat, and the next message
+    is resolved against them (see _answer_clarification)."""
+    options = [_option(i) for i in items]
+    clarify = {**clarify, "options": options}
+    labels = [o["label"] for o in options]
+    if clarify.get("op") == "cancel" and len(options) > 1:
+        labels.append("All of them")
+    return {**res, "clarify": clarify, "options": labels}
+
+
+def _proposal_reply(user_id: int, res: dict, ent: dict, cancelling: bool, attempts: int = 0) -> HandlerResult:
+    """Chat reply for a propose_change / propose_cancel_many result."""
     st = res["status"]
+    changes = {k: ent[k] for k in _CHANGE_KEYS if ent.get(k)}
+    op = "cancel" if cancelling else "update"
+    if st in ("not_found", "ambiguous"):
+        _supersede_pending(user_id)  # a new question replaces an older, unanswered proposal
+        db.session.commit()
     if st == "not_found":
         avail = "\n".join(f"- {i['start_time']}-{i['end_time']} {i['activity']}" for i in res["available"]) or "(none)"
         msg = f"I couldn't find a matching schedule entry on {res['date']}. Entries that day:\n{avail}"
+        data = res
+        if res["available"]:
+            msg += "\nWhich one do you mean?"
+            data = _clarify_data(res, res["available"], {"kind": "target", "op": op, "date": res["date"],
+                                                         "changes": changes, "attempts": attempts})
         return HandlerResult(facts=msg + "\nAsk the user which entry they mean. Nothing was changed.",
-                             fallback_reply=msg, data=res)
+                             fallback_reply=msg, data=data)
     if st == "ambiguous":
         opts = "\n".join(f"- {c['start_time']}-{c['end_time']} {c['activity']}" for c in res["candidates"])
         msg = f"More than one entry matches. Which one do you mean?\n{opts}"
-        return HandlerResult(facts=msg + "\nNothing was changed.", fallback_reply=msg, data=res)
+        data = _clarify_data(res, res["candidates"], {"kind": "target", "op": op, "date": res["date"],
+                                                      "changes": changes, "attempts": attempts})
+        return HandlerResult(facts=msg + "\nNothing was changed.", fallback_reply=msg, data=data)
     if st == "no_changes":
-        msg = f"What would you like to change about '{res['item']['activity']}'? (e.g. new time)"
-        return HandlerResult(facts=msg, fallback_reply=msg, data=res)
+        msg = (f"What would you like to change about '{res['item']['activity']}'? "
+               "(e.g. a new time like 7 PM, or \"30 minutes later\")")
+        data = {**res, "clarify": {"kind": "change", "op": "update", "item_id": res["item"]["id"],
+                                   "date": res["item"]["date"], "attempts": attempts}}
+        return HandlerResult(facts=msg, fallback_reply=msg, data=data)
     summary = res["action"]["summary"]
     warn = (" Note: " + "; ".join(res["warnings"]) + ".") if res["warnings"] else ""
-    msg = f"{summary}.{warn} Shall I apply this change? (yes / no)"
+    question = "Shall I cancel all of them?" if res["action"]["payload"]["operation"] == "cancel_many" \
+        else "Shall I apply this change?"
+    msg = f"{summary}.{warn} {question} (yes / no)"
     return HandlerResult(
         facts=f"PROPOSED (not yet applied) change: {summary}.{warn} The original schedule will be preserved.",
         fallback_reply=msg, data=res,
@@ -498,7 +645,7 @@ def _schedule_update(user_id, session_id, message, cls, language):
 def _schedule_add(user_id, session_id, message, cls, language):
     """Propose a new entry; it is only saved after the user confirms (same flow as changes)."""
     ent = cls.get("entities", {})
-    problem = _date_problem(cls)
+    problem = _date_problem(cls) or _time_problem(ent)
     if problem:
         return problem
     activity = (ent.get("activity") or ent.get("new_activity") or "").strip()
@@ -525,17 +672,14 @@ def _schedule_add(user_id, session_id, message, cls, language):
     if reason:
         msg = f"I can't add that: {reason}."
         return HandlerResult(facts=msg + " Nothing was saved.", fallback_reply=msg, data={"status": "invalid", "error": reason})
+    if schedule_service._find_identical(user_id, d, st, et, clean["activity"]):
+        msg = (f"'{clean['activity']}' is already on your schedule on {long_label(d)}, "
+               f"{fmt_time_12h(st)} – {fmt_time_12h(et)}. Nothing was added.")
+        return HandlerResult(facts=msg, fallback_reply=msg, data={"status": "duplicate"})
     overlaps = [f"Overlaps '{o.activity}' ({o.start_time:%H:%M}-{o.end_time:%H:%M})"
                 for o in schedule_service.items_for_date(user_id, d) if o.start_time < et and o.end_time > st]
-    for old in db.session.scalars(select(PendingAction).where(PendingAction.user_id == user_id,
-                                                              PendingAction.status == "pending")):
-        old.status, old.resolved_at = "cancelled", utcnow_naive()
     summary = f"Add '{clean['activity']}' on {long_label(d)}, {fmt_time_12h(st)} – {fmt_time_12h(et)}"
-    action = PendingAction(user_id=user_id, session_id=session_id, action_type="schedule_change",
-                           payload={"operation": "create", "entry": clean}, summary=summary[:500],
-                           expires_at=utcnow_naive() + timedelta(minutes=PENDING_TTL_MINUTES))
-    db.session.add(action)
-    db.session.commit()
+    action = _store_action(user_id, session_id, {"operation": "create", "entry": clean}, summary)
     note = " (No end time given, so I used 1 hour.)" if assumed_end else ""
     warn = (" Note: " + "; ".join(overlaps) + ".") if overlaps else ""
     msg = f"{summary}.{note}{warn} Shall I add it? (yes / no)"
@@ -657,20 +801,42 @@ def _is_new_session(session_id) -> bool:
     return db.session.scalar(select(func.count(ChatMessage.id)).where(ChatMessage.session_id == session_id)) <= 1
 
 
-def _confirmation_hook(user_id, session_id, message, language):
-    is_yes, is_no = bool(_YES.match(message)), bool(_NO.match(message))
-    if not (is_yes or is_no):
+def _confirmation_hook(user_id, session_id, message, language, action_id=None, **_):
+    yes, no = is_yes(message), is_no(message)
+    if not (yes or no):
         return None
-    action = get_pending(user_id, session_id)
-    if not action and _is_new_session(session_id):
-        # A "yes" that starts a new conversation (API clients that send no session_id) answers the
-        # user's latest open question, as before. A "yes" typed in a different, ongoing conversation
-        # never applies a change proposed elsewhere.
-        action = get_pending(user_id)
+    if action_id is not None:
+        # A Confirm/Cancel button on a proposal card names its action: answer exactly that one
+        # (only the owner's; a card whose action was already answered or has expired says so).
+        action = db.session.get(PendingAction, int(action_id))
+        if not action or action.user_id != user_id:
+            msg = "I couldn't find that request. Nothing was changed."
+            return HandlerResult(facts=msg, fallback_reply=msg, direct_reply=msg, data={"status": "not_found"})
+        if action.status == "pending" and action.expires_at < utcnow_naive():
+            action.status, action.resolved_at = "expired", utcnow_naive()
+            db.session.commit()
+        if action.status != "pending":
+            msg = f"That request is already {action.status}, so nothing was changed. Please ask again if needed."
+            return HandlerResult(facts=msg, fallback_reply=msg, direct_reply=msg,
+                                 data={"status": f"already_{action.status}"})
+    else:
+        action = get_pending(user_id, session_id)
+        if not action and _is_new_session(session_id):
+            # A "yes" that starts a new conversation (API clients that send no session_id) answers the
+            # user's latest open question, as before. A "yes" typed in a different, ongoing conversation
+            # never applies a change proposed elsewhere.
+            action = get_pending(user_id)
     if not action:
         return None
     try:
-        if is_yes:
+        if action.payload["operation"] == "cancel_many" and yes:
+            res = confirm_action(user_id, action.id)
+            names = ", ".join(f"'{i['activity']}'" for i in res["items"]) or "nothing"
+            msg = f"Done. Cancelled {names}. The original entries are kept in history."
+            if res["failed"]:
+                msg += " Not cancelled: " + "; ".join(f["error"] for f in res["failed"]) + "."
+            return HandlerResult(facts="APPLIED: " + msg, fallback_reply=msg, data={"confirmed": res})
+        if yes:
             res = confirm_action(user_id, action.id)
             if action.payload["operation"] == "forget_memory":
                 msg = (f"Done — I've forgotten \"{res['memory']['content']}\". (It's hidden, not erased: you can "
@@ -696,3 +862,185 @@ def _confirmation_hook(user_id, session_id, message, language):
 
 
 CONFIRMATION_HOOK.append(_confirmation_hook)
+
+
+# ---------------------------------------------------------------- follow-up dialogue (formerly in the browser)
+#
+# The answer to "which one?", "what should I change it to?", "make it 7 PM instead" and a stray "yes"
+# are resolved here, against the structured context the previous assistant message stored
+# (conversation_context.build_context), so every chat client gets the same behaviour.
+
+_ORDINALS = {"first": 1, "1st": 1, "second": 2, "2nd": 2, "third": 3, "3rd": 3, "fourth": 4, "4th": 4,
+             "fifth": 5, "5th": 5, "sixth": 6, "6th": 6, "last": -1, "mudhal": 1, "rendavathu": 2,
+             "moonavathu": 3}
+_NEVERMIND = re.compile(r"(?i)^\s*(never ?mind|forget it|leave it|skip( it)?|none( of them)?|neither)\s*[.!]*\s*$")
+_ADJUST = re.compile(r"(?i)\b(instead|make it|change it to|move it to|actually|rather|no,? (make|change|move))\b")
+
+
+def _changes_from(message: str) -> dict:
+    """The change a short follow-up asks for: "7 PM", "7-8 PM", "30 minutes later", "tomorrow"."""
+    from ..utils.date_extraction import extract_date_reference, extract_shift, extract_times
+    shift = extract_shift(message)
+    if shift:
+        return {"shift_minutes": shift}
+    out = {}
+    times = extract_times(message)
+    if times:
+        out["new_start_time"] = times[0]["time"].strftime("%H:%M")
+        if len(times) > 1:
+            out["new_end_time"] = times[1]["time"].strftime("%H:%M")
+    ref = extract_date_reference(message, today_local())
+    if ref and ref.get("kind") == "date":
+        out["new_date"] = ref["date"].isoformat()
+    return out
+
+
+def _resolve_selection(message: str, options: list[dict]) -> tuple[list[dict], str] | None:
+    """Which of the offered entries the user picked: (chosen, how) or None."""
+    from ..utils.date_extraction import extract_times
+    t = message.lower().strip(" .!?")
+    if not options:
+        return None
+    if _ALL_RE.search(t):
+        return list(options), "all"
+    for tm in extract_times(message):
+        hit = [o for o in options if o["start_time"] == tm["time"].strftime("%H:%M")]
+        if hit:
+            return hit, "time"
+    m = re.fullmatch(r"(?:the\s+)?(?:#|no\.?|number|option)?\s*(\d{1,2})(?:st|nd|rd|th)?(?:\s+one)?", t)
+    if m and 1 <= int(m.group(1)) <= len(options):
+        return [options[int(m.group(1)) - 1]], "number"
+    for word, n in _ORDINALS.items():
+        if re.search(rf"\b{word}\b", t):
+            if n == -1 or n <= len(options):
+                return [options[n - 1 if n > 0 else -1]], "number"
+    words = _words(message)
+    scored = [(len(words & _words(o["activity"])), o) for o in options]
+    best = max(s for s, _ in scored)
+    if best:
+        hit = [o for s, o in scored if s == best]
+        if len(hit) == 1 or len({o["activity"].lower() for o in hit}) == 1 and len(hit) == len(options):
+            return hit, "name"
+    return None
+
+
+def _is_new_request(message: str) -> bool:
+    from . import intent_rules
+    return intent_rules.best_intent(message)[0] != "GENERAL_CHAT" or len(message.split()) > 8
+
+
+def _ask_again(c: dict, prompt: str) -> HandlerResult:
+    opts = c.get("options") or []
+    lines = "\n".join(f"{n}. {o['label']}" for n, o in enumerate(opts, 1))
+    msg = prompt + (f"\n{lines}" if lines else "")
+    labels = [o["label"] for o in opts] + (["All of them"] if c.get("op") == "cancel" and len(opts) > 1 else [])
+    data = {"status": "clarify", "clarify": {**c, "attempts": int(c.get("attempts") or 0) + 1}}
+    if labels:
+        data["options"] = labels
+    return HandlerResult(facts=msg + "\nNothing was changed.", fallback_reply=msg, direct_reply=msg, data=data)
+
+
+def _answer_clarification(user_id: int, session_id: int, message: str, c: dict) -> HandlerResult | None:
+    if is_no(message) or _NEVERMIND.match(message):
+        msg = "Okay, I won't change anything."
+        return HandlerResult(facts=msg, fallback_reply=msg, direct_reply=msg, data={"status": "clarification_cancelled"})
+    cancelling = c.get("op") == "cancel"
+    changes = dict(c.get("changes") or {})
+    try:
+        if c.get("kind") == "target":
+            picked = _resolve_selection(message, c.get("options") or [])
+            if picked:
+                chosen, how = picked
+                if how != "time" and not cancelling:
+                    changes.update(_changes_from(message))  # "the second one, to 7 PM"
+                if len(chosen) > 1:
+                    if not cancelling:
+                        return _ask_again(c, "I can change one entry at a time. Which one should I change?")
+                    items = [schedule_service.get_item(user_id, o["id"]) for o in chosen]
+                    items = [i for i in items if i.status != "cancelled"]
+                    if not items:
+                        msg = "Those entries are already cancelled. Nothing was changed."
+                        return HandlerResult(facts=msg, fallback_reply=msg, direct_reply=msg, data={"status": "not_found"})
+                    res = propose_cancel_many(user_id, session_id, items) if len(items) > 1 else \
+                        propose_change(user_id, session_id, {}, "", item_id=items[0].id, cancel=True)
+                else:
+                    res = propose_change(user_id, session_id, changes, "", item_id=chosen[0]["id"], cancel=cancelling)
+                return _proposal_reply(user_id, res, changes, cancelling)
+        elif c.get("kind") == "change" and c.get("item_id"):
+            new = _changes_from(message)
+            if new or wants_cancel(message, {}):
+                res = propose_change(user_id, session_id, new, "", item_id=c["item_id"], cancel=not new)
+                return _proposal_reply(user_id, res, new, not new)
+    except (ValidationError, NotFoundError) as exc:
+        return _invalid_change(exc)
+    if _is_new_request(message):
+        return None  # the user moved on: answer the new question normally
+    if int(c.get("attempts") or 0) >= 1:
+        msg = "I still couldn't tell what you meant, so I've left your schedule unchanged."
+        return HandlerResult(facts=msg, fallback_reply=msg, direct_reply=msg, data={"status": "clarification_failed"})
+    if c.get("kind") == "change":
+        return _ask_again(c, "Sorry, I didn't catch the change. What should I change it to? "
+                             "For example \"7 PM\", \"7-8 PM\" or \"30 minutes later\".")
+    return _ask_again(c, "Sorry, I didn't catch which one. Please pick one (a number, a time or the name):")
+
+
+def _adjust_pending(user_id: int, session_id: int, message: str, action: PendingAction,
+                    language: str) -> HandlerResult | None:
+    """"Make it 7 PM instead" while a change or a new entry is waiting for confirmation."""
+    new = _changes_from(message)
+    if not new:
+        return None
+    p = action.payload
+    try:
+        if p["operation"] == "update":
+            item = schedule_service.get_item(user_id, p["item_id"])
+            ent = dict(new)
+            if p["changes"]["date"] != item.schedule_date.isoformat() and "new_date" not in ent:
+                ent["new_date"] = p["changes"]["date"]
+            if p["changes"]["activity"] != item.activity:
+                ent["new_activity"] = p["changes"]["activity"]
+            res = propose_change(user_id, session_id, ent, "", item_id=item.id, cancel=False)
+            return _proposal_reply(user_id, res, ent, False)
+        if p["operation"] == "create":
+            e = p["entry"]
+            st, et = parse_time(e["start_time"]), parse_time(e["end_time"])
+            day = parse_date(new.get("new_date") or e["date"])
+            dur = datetime.combine(day, et) - datetime.combine(day, st)
+            if "shift_minutes" in new:
+                start = datetime.combine(day, st) + timedelta(minutes=new["shift_minutes"])
+                end = start + dur
+            elif "new_start_time" in new:
+                start = datetime.combine(day, parse_time(new["new_start_time"]))
+                end = datetime.combine(day, parse_time(new["new_end_time"])) if new.get("new_end_time") else start + dur
+            else:
+                start, end = datetime.combine(day, st), datetime.combine(day, et)
+            if start.date() != day or end.date() != day:
+                raise ValidationError("that would push it outside the day")
+            cls = {"entities": {"activity": e["activity"], "date": day.isoformat(),
+                                "new_start_time": start.strftime("%H:%M"), "new_end_time": end.strftime("%H:%M")}}
+            return _schedule_add(user_id, session_id, message, cls, language)
+    except (ValidationError, NotFoundError) as exc:
+        return _invalid_change(exc)
+    return None
+
+
+def _dialogue_hook(user_id, session_id, message, language, prev_context=None, action_id=None, **_):
+    ctx = prev_context or {}
+    if ctx.get("clarify"):
+        result = _answer_clarification(user_id, session_id, message, ctx["clarify"])
+        if result is not None:
+            return result
+    if _ADJUST.search(message) and not (is_yes(message) or is_no(message)):
+        action = get_pending(user_id, session_id)
+        if action and action.payload.get("operation") in ("update", "create"):
+            result = _adjust_pending(user_id, session_id, message, action, language)
+            if result is not None:
+                return result
+    if (is_yes(message) or is_no(message)) and ctx.get("awaiting") in ("confirmation", "resolved"):
+        # The previous turn was a confirmation question that has since been answered or has expired.
+        msg = "There's nothing waiting for your confirmation right now."
+        return HandlerResult(facts=msg, fallback_reply=msg, direct_reply=msg, data={"status": "nothing_pending"})
+    return None
+
+
+CONFIRMATION_HOOK.append(_dialogue_hook)

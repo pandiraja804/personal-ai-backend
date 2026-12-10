@@ -258,3 +258,45 @@ def test_goal_and_skill_statements_are_acknowledged_not_answered_as_queries(clie
     assert not [m for m in memories(client) if "API module" in m["content"]]
     # Questions keep their own intent.
     assert chat(client, "What are my skills?")["intent"] == "PROFILE_QUERY"
+
+
+# --- bug: "My current projects are:" + numbered list was not saved ------------------------------------
+PROJECTS_MSG = """My current projects are:
+1. Tamil Nadu Government HMIS.
+2. Personal AI Assistant using Angular, Flask and PostgreSQL.
+3. HMIS OP Patient No-Show Prediction using Machine Learning.
+4. Generative AI chatbot."""
+PROJECTS = ("Tamil Nadu Government HMIS", "Personal AI Assistant using Angular, Flask and PostgreSQL",
+            "HMIS OP Patient No-Show Prediction using Machine Learning", "Generative AI chatbot")
+
+
+def test_numbered_project_list_is_saved_and_retrieved_in_a_new_session(client, fake_ai, ctx):
+    offline(fake_ai)
+    first = chat(client, PROJECTS_MSG)
+    assert len(first["data"]["memory_saved"]) == 4 and first["intent"] == "GENERAL_CHAT"
+    rows = db.session.scalars(select(PersonalMemory).where(PersonalMemory.category == "project",
+                                                           PersonalMemory.is_active.is_(True))).all()
+    assert len(rows) == 4 and all(r.user_id == 1 and r.source == "chat_auto" for r in rows)
+    d = chat(client, "Tell me my current projects.")            # new conversation
+    assert d["session_id"] != first["session_id"] and d["intent"] == "PROFILE_QUERY"
+    for p in PROJECTS:
+        assert p in reply(d), (p, reply(d))
+    chat(client, PROJECTS_MSG)                                 # repeating it creates no duplicates
+    assert len([m for m in memories(client) if m["category"] == "project"]) == 4
+
+
+def test_bulleted_skill_and_learning_lists(client, fake_ai):
+    offline(fake_ai)
+    chat(client, "My skills are:\n- Angular\n- Node.js\n- Python\nI am currently learning:\n* Generative AI\n* Machine Learning")
+    keys = {m["memory_key"] for m in memories(client)}
+    assert {"skill:angular", "skill:node_js", "skill:python", "learning:generative_ai", "learning:machine_learning"} <= keys
+
+
+def test_rules_used_when_ai_extraction_finds_nothing(app, client, fake_ai):
+    app.config["MEMORY_AI_EXTRACTION"] = True
+    try:
+        fake_ai.json_responses += [{"intent": "GENERAL_CHAT", "entities": {}}, {"memories": []}]
+        chat(client, PROJECTS_MSG)
+        assert len([m for m in memories(client) if m["category"] == "project"]) == 4
+    finally:
+        app.config["MEMORY_AI_EXTRACTION"] = False

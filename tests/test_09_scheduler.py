@@ -142,12 +142,13 @@ def test_apscheduler_jobs_configured_in_ist(app, monkeypatch):
     try:
         jobs = {j.id: j for j in sched.get_jobs()}
         assert set(jobs) == {"daily_goal", "hourly_checkin", "daily_closure", "finalize_day", "recovery",
-                             "startup_recovery"}
+                             "startup_recovery", "user_timezones"}
         assert str(jobs["hourly_checkin"].trigger.timezone) == "Asia/Kolkata"
         assert "hour='10-21'" in str(jobs["hourly_checkin"].trigger)
         assert "hour='9'" in str(jobs["daily_goal"].trigger)
+        assert "minute='0,30'" in str(jobs["user_timezones"].trigger)  # users in other timezones
         # calling start again does not duplicate jobs
-        assert scheduler_service.start_scheduler(app) is sched and len(sched.get_jobs()) == 6
+        assert scheduler_service.start_scheduler(app) is sched and len(sched.get_jobs()) == 7
     finally:
         sched.shutdown(wait=False)
         monkeypatch.setattr(scheduler_service, "_scheduler", None)

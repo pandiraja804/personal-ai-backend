@@ -71,7 +71,7 @@ class ActivityLog(TimestampMixin, db.Model):
     ai_description: Mapped[str | None] = mapped_column(String(500))
     ai_confidence: Mapped[float | None] = mapped_column(Float)
     classification_source: Mapped[str] = mapped_column(String(20), nullable=False)
-    schedule_item_id: Mapped[int | None] = mapped_column(ForeignKey("schedule_items.id", ondelete="SET NULL"))
+    schedule_item_id: Mapped[int | None] = mapped_column(ForeignKey("schedule_items.id", ondelete="SET NULL"), index=True)
     matches_plan: Mapped[bool | None] = mapped_column(Boolean)
     is_corrected: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     revision_history: Mapped[list | None] = mapped_column(JSON)
@@ -111,7 +111,7 @@ class CheckinSlot(TimestampMixin, db.Model):
     prompted_at: Mapped[datetime | None] = mapped_column(DateTime)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime)
     recovered: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
-    activity_log_id: Mapped[int | None] = mapped_column(ForeignKey("activity_logs.id", ondelete="SET NULL"))
+    activity_log_id: Mapped[int | None] = mapped_column(ForeignKey("activity_logs.id", ondelete="SET NULL"), index=True)
 
     def to_dict(self):
         return {

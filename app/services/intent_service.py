@@ -7,7 +7,8 @@ re-validate any entity before touching the database.
 import logging
 import re
 
-from ..utils.date_extraction import extract_date_reference, extract_time_window, extract_times, strip_dates
+from ..utils.date_extraction import (extract_date_reference, extract_shift, extract_time_window, extract_times,
+                                     invalid_times, strip_dates)
 from ..utils.datetime_utils import now_local, today_local
 from ..utils.errors import AIServiceError, ValidationError
 from ..utils.validators import parse_date, parse_time
@@ -34,7 +35,7 @@ _SCHEMA = (
 )
 
 _PROMPT = """You classify messages sent to a personal productivity assistant. Users write English, Tamil, or Tanglish.
-Current local date/time (Asia/Kolkata): {now} ({weekday}).
+Current local date/time ({tz}): {now} ({weekday}).
 Intents:
 - TODAY_PLAN: asks for today's plan/schedule ("what is my plan today", "inniki enna plan").
 - CURRENT_ACTIVITY: what should I do now / what's scheduled right now ("ippo enna pannanum").
@@ -70,7 +71,7 @@ def classify(message: str, use_ai: bool = True) -> dict:
         now = now_local()
         try:
             data = ai.chat_json(
-                _PROMPT.format(now=now.strftime("%Y-%m-%d %H:%M"), weekday=now.strftime("%A")),
+                _PROMPT.format(now=now.strftime("%Y-%m-%d %H:%M"), weekday=now.strftime("%A"), tz=now.tzinfo),
                 [{"role": "user", "content": message}], schema_hint=_SCHEMA,
             )
             result = _sanitize(data)
@@ -92,9 +93,30 @@ _PLAN_WORDS = re.compile(r"\b(plan|plans|schedule|schedules|activit\w*|tasks?|ag
                          r"திட்டம்|என்ன)\b|திட்ட|என்ன", re.I)
 
 
+def apply_schedule_details(message: str, result: dict) -> dict:
+    """Deterministic details of a schedule change, for AI and keyword results alike:
+    - time_errors: times the user wrote that are not valid ("25 PM") -> the handler reports them, never guesses;
+    - shift_minutes: a relative move ("30 minutes later", "prepone by 1 hour"); the AI cannot compute the new
+      times itself (it does not know the entry), so any new_start/new_end it guessed are replaced by the shift."""
+    if result.get("intent") not in ("SCHEDULE_UPDATE", "SCHEDULE_ADD"):
+        return result
+    ent = result.setdefault("entities", {})
+    errors = invalid_times(message)
+    if errors:
+        ent["time_errors"] = errors
+    if result["intent"] == "SCHEDULE_UPDATE":
+        shift = extract_shift(message)
+        if shift:
+            ent["shift_minutes"] = shift
+            ent.pop("new_start_time", None)
+            ent.pop("new_end_time", None)
+    return result
+
+
 def apply_date_reference(message: str, result: dict) -> dict:
     """Attach the requested date AND part of day (morning/afternoon/evening/night or an explicit
     "between 2 PM and 6 PM" range). Deterministic; works with or without AI."""
+    result = apply_schedule_details(message, result)
     result = _apply_date(message, result)
     window = extract_time_window(message)
     if not window:
@@ -245,7 +267,10 @@ def _change_entities(message: str, intent: str) -> dict:
 _UPDATE_FILLER = re.compile(
     r"(?i)\b(please|change|move|reschedule|shift|postpone|prepone|cancel|remove|delete|drop|maathu|mathu|maathunga|"
     r"pannu|pannunga|time|timing|today|tomorrow|tonight|my|the|a|an|to|from|at|on|for|ku|kku|schedule|plan|"
-    r"activity|activities|entry|slot|session|it|this|that|inniki|naalaiku|morning|afternoon|evening|night)\b")
+    r"activity|activities|entry|slot|session|it|this|that|inniki|naalaiku|morning|afternoon|evening|night|"
+    # relative moves and "all" ("push gym by 30 minutes", "cancel all my meetings"): not part of the name
+    r"push|delay|by|later|earlier|early|sooner|back|ahead|forward|instead|half|an hour|hours?|hrs?|minutes?|mins?|"
+    r"one|two|three|all|both|everything|of them|\d+)\b")
 
 
 def _update_activity_hint(message: str) -> str | None:

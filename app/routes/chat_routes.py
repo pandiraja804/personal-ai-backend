@@ -14,8 +14,12 @@ def send_message():
     body = get_json_body()
     sid = body.get("session_id")
     sid = parse_int(sid, "session_id", 1) if sid is not None else None
-    result = chat_service.handle_message(uid, body.get("message"), sid)
-    return success(result, 201)
+    aid = body.get("action_id")
+    aid = parse_int(aid, "action_id", 1) if aid is not None else None
+    result = chat_service.handle_message(uid, body.get("message"), sid, action_id=aid,
+                                         client_message_id=body.get("client_message_id"))
+    # A retried message that was already answered returns the stored reply (200, nothing new created).
+    return success(result, 200 if result.get("duplicate") else 201)
 
 
 @bp.post("/chat/sessions")

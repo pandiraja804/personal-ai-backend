@@ -211,7 +211,9 @@ RULES: list[IntentRule] = [
     IntentRule("SCHEDULE_ADD", [r"^(please |can you |could you )?(add|create|book|insert|put|set up)\b",
                                 r"^(please )?schedule (a|an|my)\b|\b(add pannu|serthu|sethu)\b|சேர்"],
                negative=[r"\bgoal\b", r"\bmemory\b"], priority=82),
-    IntentRule("SCHEDULE_UPDATE", [r"\b(change|move|reschedule|shift|postpone|prepone|cancel|maathu|mathu|maathunga)\b"],
+    IntentRule("SCHEDULE_UPDATE", [r"\b(change|move|reschedule|shift|postpone|prepone|cancel|maathu|mathu|maathunga)\b",
+                                   # "push gym by 30 minutes", "delay lunch by an hour" (relative moves)
+                                   r"\b(push|delay)\b(\s+\S+){0,4}\s+by\s+(\d+|an?|one|two|half)\b"],
                negative=[r"\b(change|update) my (name|profile|settings|language|theme)\b", r"^how (do|can) i\b",
                          # noun / figurative uses ("climate change", "move on") and essay/explain requests
                          r"\bclimate change\b|\bchange (management|of heart)\b|\bmove on\b|\bcancel culture\b"

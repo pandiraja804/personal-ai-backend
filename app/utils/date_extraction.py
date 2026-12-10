@@ -207,6 +207,74 @@ def extract_times(text: str) -> list[dict]:
     return out
 
 
+_TIME_LIKE = re.compile(r"(?<![\d:.])(\d{1,2})(?::(\d{2}))?\s*(a\.?m\.?|p\.?m\.?)(?![a-z])|(?<![\d:.])(\d{1,2}):(\d{2})(?![\d])",
+                        re.I)
+
+
+def invalid_times(text: str) -> list[dict]:
+    """Times the user wrote that are not valid clock times ("25 PM", "7:75 PM", "26:00"):
+    [{"raw", "reason"}]. extract_times() skips these silently; a schedule change must report them instead."""
+    out = []
+    for m in _TIME_LIKE.finditer(strip_dates(text or "")):
+        raw = m.group(0).strip()
+        if m.group(3):  # with AM/PM
+            h, mi = int(m.group(1)), int(m.group(2) or 0)
+            if mi > 59:
+                out.append({"raw": raw, "reason": "minutes must be between 00 and 59"})
+            elif not 1 <= h <= 12:
+                out.append({"raw": raw, "reason": f"{h} isn't a valid hour with {m.group(3).replace('.', '').upper()}"})
+        else:
+            h, mi = int(m.group(4)), int(m.group(5))
+            if mi > 59:
+                out.append({"raw": raw, "reason": "minutes must be between 00 and 59"})
+            elif h > 23:
+                out.append({"raw": raw, "reason": "hours must be between 0 and 23"})
+    return out
+
+
+_AMOUNT = r"(\d+(?:\.\d+)?|one|two|three|four|half an?|half|an?|thirty|fifteen|forty[- ]?five|ninety)"
+_UNIT = r"(hours?|hrs?|hr|h|minutes?|mins?|min)"
+_SHIFT = re.compile(_AMOUNT + r"\s*" + _UNIT + r"\s*(earlier|early|before|sooner|later|late|after|forward|ahead|back)\b")
+# "postpone lunch by 1 hour", "push my gym session by 30 minutes": the verb gives the direction, so up to
+# three words (the activity) may stand between the verb and "by".
+_SHIFT_BY = re.compile(r"\b(earlier|later|before|after|prepone|postpone|delay|push(?:\s+(?:it|this|that))?\s+back|push)"
+                       r"(?:\s+[a-z0-9'-]+){0,3}?\s+by\s+" + _AMOUNT + r"\s*" + _UNIT)
+_WORD_AMOUNTS = {"one": 1, "two": 2, "three": 3, "four": 4, "a": 1, "an": 1, "thirty": 30, "fifteen": 15,
+                 "forty five": 45, "forty-five": 45, "fortyfive": 45, "ninety": 90}
+
+
+def _amount_minutes(amount: str, unit: str) -> int:
+    a = amount.strip()
+    if a.startswith("half"):
+        n = 0.5
+    elif a in _WORD_AMOUNTS:
+        n = _WORD_AMOUNTS[a]
+        if a in ("thirty", "fifteen", "forty five", "forty-five", "fortyfive", "ninety"):
+            return int(n) if unit.startswith("m") else int(n * 60)
+    else:
+        n = float(a)
+    return int(round(n * 60)) if unit.startswith("h") else int(round(n))
+
+
+def extract_shift(text: str) -> int | None:
+    """Relative move in minutes: "30 minutes later" -> 30, "1 hour earlier" -> -60, "push it back by 2 hours"
+    -> 120, "prepone by 15 min" -> -15. None when the message has no relative shift."""
+    t = (text or "").lower()
+    m = _SHIFT.search(t)
+    if m:
+        mins = _amount_minutes(m.group(1), m.group(2))
+        word = m.group(3)
+        sign = -1 if word in ("earlier", "early", "before", "sooner") or (word == "back" and not re.search(r"\bpush", t)) else 1
+        return mins * sign
+    m = _SHIFT_BY.search(t)
+    if m:
+        mins = _amount_minutes(m.group(2), m.group(3))
+        return mins * (-1 if re.match(r"(earlier|before|prepone)", m.group(1)) else 1)
+    if re.search(r"\b(prepone|earlier)\b", t) and re.search(r"\b(an|one) ?hour\b", t):
+        return -60
+    return None
+
+
 def extract_time_window(text: str) -> dict | None:
     """Requested part of the day: {"name", "start": time, "end": time, "label", "text"} or None.
 

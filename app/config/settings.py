@@ -123,8 +123,18 @@ class BaseConfig:
 
     # Long-term personal memory: extract durable facts from chat messages (memory_extraction.py).
     MEMORY_AUTO_EXTRACT = (_env("MEMORY_AUTO_EXTRACT", "true") or "true").lower() == "true"
-    # Use OpenAI for extraction (falls back to built-in rules when it is unavailable).
+    # Use the AI provider for extraction (falls back to built-in rules when it is unavailable).
     MEMORY_AI_EXTRACTION = (_env("MEMORY_AI_EXTRACTION", "true") or "true").lower() == "true"
+
+    # AI provider (app/services/ai_service.py): "gemini" or "openai". Empty = Gemini when GEMINI_API_KEY
+    # is set, otherwise OpenAI. Keys stay on the server; the frontend never sees them.
+    AI_PROVIDER = (_env("AI_PROVIDER", "") or "").strip().lower()
+
+    # Google Gemini (official google-genai SDK). GEMINI_MODEL must be a model this key can use:
+    # `flask --app app ai check` lists them and sends a test request.
+    GEMINI_API_KEY = _env("GEMINI_API_KEY")
+    GEMINI_MODEL = (_env("GEMINI_MODEL", "") or "").strip() or None
+    GEMINI_TIMEOUT_SECONDS = float(_env("GEMINI_TIMEOUT_SECONDS", "25") or "25")
 
     # OpenAI configuration
     OPENAI_API_KEY = _env("OPENAI_API_KEY")
@@ -229,6 +239,10 @@ class TestingConfig(BaseConfig):
     SECRET_KEY = "test-secret-key"
 
     OPENAI_API_KEY = "test-key-not-used"
+    # Tests never call a real AI API (a GEMINI_API_KEY in the developer's .env must not be used).
+    AI_PROVIDER = "openai"
+    GEMINI_API_KEY = None
+    GEMINI_MODEL = None
 
     TIMEZONE = "Asia/Kolkata"
 

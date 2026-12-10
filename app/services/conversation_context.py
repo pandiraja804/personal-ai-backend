@@ -101,7 +101,16 @@ def apply_followup(message: str, cls: dict, prev: dict | None) -> dict:
 
 
 def build_context(intent: str, cls: dict, data: dict | None) -> dict | None:
-    """Structured context to remember after a schedule answer (None for everything else)."""
+    """Structured context to remember after a schedule answer (None for everything else).
+    Also kept for the dialogue hook in assistant_service:
+      {"intent", "clarify": {...}}       the assistant asked "which one?" / "change it to what?"
+      {"intent", "awaiting": "confirmation" | "resolved"}   a yes/no question was asked / answered"""
+    if data and isinstance(data.get("clarify"), dict):
+        return {"intent": intent, "clarify": data["clarify"], "date": data["clarify"].get("date")}
+    if data and data.get("status") == "pending_confirmation":
+        return {"intent": intent, "awaiting": "confirmation"}
+    if intent == "CONFIRMATION" and data and (data.get("confirmed") or data.get("cancelled")):
+        return {"intent": intent, "awaiting": "resolved"}
     if intent not in SCHEDULE_INTENTS or not data:
         return None
     ent = cls.get("entities", {})

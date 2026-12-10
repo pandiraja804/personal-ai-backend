@@ -28,7 +28,7 @@ class Notification(TimestampMixin, db.Model):
     message: Mapped[str] = mapped_column(Text, nullable=False)
     payload: Mapped[dict | None] = mapped_column(JSON)
     dedupe_key: Mapped[str] = mapped_column(String(150), unique=True, nullable=False)
-    slot_id: Mapped[int | None] = mapped_column(ForeignKey("checkin_slots.id", ondelete="SET NULL"))
+    slot_id: Mapped[int | None] = mapped_column(ForeignKey("checkin_slots.id", ondelete="SET NULL"), index=True)
     status: Mapped[str] = mapped_column(String(20), default="unread", nullable=False)
     read_at: Mapped[datetime | None] = mapped_column(DateTime)
 

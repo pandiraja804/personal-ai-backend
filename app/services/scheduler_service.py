@@ -10,7 +10,9 @@ Design:
   process does the work per trigger, and a process that starts while an old one is shutting down
   (deploys) still runs the next trigger.
 
-Timeline (Asia/Kolkata, configurable tracking window 09:00-21:00):
+Timeline (in each USER's timezone, users.timezone, default Asia/Kolkata; tracking window 09:00-21:00).
+The fixed cron jobs follow the default timezone; the `user_timezones` job (every :00/:30) serves users
+whose local hours fall at other server times:
   09:00          daily goal prompt (+ yesterday's top recommendation)
   10:00..21:00   hourly check-in prompt for the previous hour
   21:00          daily closure
@@ -27,7 +29,7 @@ from sqlalchemy import select, text
 
 from ..extensions import db
 from ..models import CheckinSlot, DailySummary, User
-from ..utils.datetime_utils import fmt_time_12h, get_tz, now_local, utcnow_naive
+from ..utils.datetime_utils import fmt_time_12h, get_tz, now_local, user_timezone, utcnow_naive
 from . import activity_service, notification_service, productivity_service, schedule_service
 
 log = logging.getLogger(__name__)
@@ -177,20 +179,23 @@ def reconcile(now: datetime | None = None, user_ids: list[int] | None = None) ->
     """Idempotent catch-up: yesterday (finalize) + today, for all active users or only `user_ids`."""
     now = now or now_local()
     totals: dict = {}
-    q = select(User.id).where(User.is_active.is_(True))
+    q = select(User.id, User.timezone).where(User.is_active.is_(True))
     if user_ids is not None:
         q = q.where(User.id.in_(user_ids))
-    users = db.session.scalars(q).all()
-    for uid in users:
-        for d in (now.date() - timedelta(days=1), now.date()):
-            try:
-                stats = process_day(uid, d, now)
-            except Exception:
-                db.session.rollback()
-                log.exception("Scheduler processing failed for user %s on %s", uid, d)
-                continue
-            for k, v in stats.items():
-                totals[k] = totals.get(k, 0) + v
+    users = db.session.execute(q).all()
+    for uid, tz_name in users:
+        # Each user's day, prompts and slots follow their own timezone (users.timezone).
+        with user_timezone(tz_name):
+            user_now = now.astimezone(get_tz())
+            for d in (user_now.date() - timedelta(days=1), user_now.date()):
+                try:
+                    stats = process_day(uid, d, user_now)
+                except Exception:
+                    db.session.rollback()
+                    log.exception("Scheduler processing failed for user %s on %s", uid, d)
+                    continue
+                for k, v in stats.items():
+                    totals[k] = totals.get(k, 0) + v
     _status["last_reconcile"] = now.isoformat(timespec="seconds")
     _status["last_result"] = totals
     return totals
@@ -272,6 +277,11 @@ def start_scheduler(app: Flask):
                   replace_existing=True)
     sched.add_job(_job, "cron", hour=FINALIZE_AT.hour, minute=FINALIZE_AT.minute, args=[app, "finalize_day"],
                   id="finalize_day", replace_existing=True)
+    # Users in another timezone (users.timezone) reach 09:00 / the hour / 23:30 at different server times:
+    # reconcile() processes every user in their own zone, so a run on every hour and half hour serves them
+    # without delay (idempotent; the jobs above keep the default-timezone timeline exactly as before).
+    sched.add_job(_job, "cron", minute="0,30", second=20, args=[app, "user_timezones"], id="user_timezones",
+                  replace_existing=True)
     sched.add_job(_job, "interval", minutes=15, args=[app, "recovery"], id="recovery", replace_existing=True)
     sched.add_job(_job, "date", run_date=datetime.now(tz) + timedelta(seconds=5), args=[app, "startup_recovery"],
                   id="startup_recovery", replace_existing=True)

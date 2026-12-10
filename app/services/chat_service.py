@@ -186,7 +186,7 @@ def build_system_prompt(user_id: int, message: str, language: str, session_id: i
     now = now_local()
     parts = [
         "You are a warm, supportive Personal AI Assistant focused on productivity, planning and personal growth.",
-        f"Current local date/time: {now:%A, %d %B %Y, %I:%M %p} (Asia/Kolkata).",
+        f"Current local date/time: {now:%A, %d %B %Y, %I:%M %p} ({now.tzinfo}).",
         LANGUAGE_INSTRUCTIONS.get(language, LANGUAGE_INSTRUCTIONS["en"]),
         "Be concise (usually 1-5 sentences), natural and helpful.",
         "STRICT RULE: never invent schedule entries, activity records, productivity numbers or personal facts. "
@@ -240,8 +240,43 @@ def _save(session: ChatSession, user_id: int, role: str, content: str, **kw) -> 
     return m
 
 
-def handle_message(user_id: int, message, session_id: int | None = None) -> dict:
+def _validate_client_id(value) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or not 1 <= len(value.strip()) <= 64:
+        raise ValidationError("'client_message_id' must be a string of 1-64 characters.")
+    return value.strip()
+
+
+def _find_retry(session: ChatSession, client_message_id: str) -> tuple[ChatMessage | None, ChatMessage | None]:
+    """A message already sent with this client_message_id in this session (a retry after a network error
+    or an AI failure), and the reply it got, if any. Looks at recent turns only."""
+    recent = db.session.scalars(select(ChatMessage).where(ChatMessage.session_id == session.id)
+                                .order_by(ChatMessage.id.desc()).limit(40)).all()
+    for i, m in enumerate(recent):
+        if m.role == "user" and (m.meta or {}).get("client_message_id") == client_message_id:
+            later = [r for r in recent[:i] if r.role == "assistant"]
+            return m, (later[-1] if later else None)
+    return None, None
+
+
+def _stored_reply(session: ChatSession, user_msg: ChatMessage, assistant_msg: ChatMessage) -> dict:
+    meta = assistant_msg.meta or {}
+    return {
+        "session_id": session.id, "intent": assistant_msg.intent, "language": assistant_msg.language,
+        "user_message": user_msg.to_dict(), "assistant_message": assistant_msg.to_dict(),
+        "data": meta.get("data") or None, "ai_fallback_used": bool(meta.get("ai_fallback")),
+        "response_source": meta.get("response_source"), "duplicate": True,
+    }
+
+
+def handle_message(user_id: int, message, session_id: int | None = None, action_id: int | None = None,
+                   client_message_id: str | None = None) -> dict:
+    """One chat turn. action_id: the proposal card a Confirm/Cancel button answers.
+    client_message_id: set by the client per message and reused on retry, so a retried send never
+    stores the message twice and returns the reply already given (if there was one)."""
     message = _validate_message(message)
+    client_message_id = _validate_client_id(client_message_id)
     if session_id is not None:
         session = get_session(user_id, int(session_id))
     else:
@@ -249,15 +284,23 @@ def handle_message(user_id: int, message, session_id: int | None = None) -> dict
     if session.title == "New conversation":
         session.title = message[:60]
 
+    user_msg = None
+    if client_message_id:
+        user_msg, answered = _find_retry(session, client_message_id)
+        if user_msg and answered:
+            return _stored_reply(session, user_msg, answered)
+
     language = detect_language(message)
     prev_context = conversation_context.previous_context(session.id)
-    user_msg = _save(session, user_id, "user", message, language=language)
+    if user_msg is None:  # (a retry of a message whose reply failed is answered again, not stored twice)
+        user_msg = _save(session, user_id, "user", message, language=language,
+                         meta={"client_message_id": client_message_id} if client_message_id else None)
 
     result: HandlerResult | None = None
     classification = None
     memory_saved: list[dict] = []
     for hook in CONFIRMATION_HOOK:
-        result = hook(user_id, session.id, message, language)
+        result = hook(user_id, session.id, message, language, prev_context=prev_context, action_id=action_id)
         if result is not None:
             classification = {"intent": "CONFIRMATION", "confidence": 1.0, "entities": {}, "source": "rule"}
             break
@@ -312,7 +355,7 @@ def handle_message(user_id: int, message, session_id: int | None = None) -> dict
 
     intent = classification["intent"]
     # Honest provenance of the reply (additive field; `ai_fallback_used` keeps its old meaning):
-    #   ai              - phrased by OpenAI
+    #   ai              - phrased by the AI provider (Gemini or OpenAI)
     #   database        - built from the user's records without AI
     #   rules           - built-in assistant text (greeting, motivation, focus, help) without AI
     #   offline_limited - the question needed AI, which is unavailable (the only case for an "AI unavailable" warning)

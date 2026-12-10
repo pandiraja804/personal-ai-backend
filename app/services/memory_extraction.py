@@ -5,7 +5,7 @@ same turn can already use what was just learned):
 
   1. gate      - only declarative first-person statements ("I am...", "I work at...", "I'm learning...");
                  questions, requests and very short messages are skipped without any AI call.
-  2. extract   - OpenAI JSON extraction (MEMORY_AI_EXTRACTION, default on) with the user's existing memory
+  2. extract   - AI JSON extraction (Gemini/OpenAI via ai_service) (MEMORY_AI_EXTRACTION, default on) with the user's existing memory
                  keys, so a changed fact reuses its key; deterministic rules when the AI is off/unavailable.
   3. store     - memory_service.upsert_extracted(): one ACTIVE row per (user, memory_key). A changed value
                  archives the old row (is_active=false, kept as history) and adds the new one.
@@ -84,10 +84,75 @@ def _items(text: str) -> list[str]:
     return out
 
 
+# "My current projects are:" / "My skills:" / "I am currently working on:" followed by a list
+_LIST_HEADER = re.compile(
+    r"(?i)^\s*(?:my\s+(?:current\s+|ongoing\s+|recent\s+|main\s+|key\s+|technical\s+|long[- ]term\s+|career\s+)*"
+    r"(?P<noun>projects?|skills?|goals?|learning(?:\s+topics)?|courses)\s*(?:are|is|include|includes)?\s*:?"
+    r"|I(?:'m| am)\s+(?:currently\s+|also\s+)?(?P<verb>working on|building|learning|studying)\s*:)\s*(?P<rest>.*)$")
+_LIST_ITEM = re.compile(r"^\s*(?:\d{1,2}\s*[.)]|[-*•–])\s*(?P<item>\S.*)$")
+_LIST_CATEGORY = {"project": "project", "skill": "skill", "goal": "goal", "learning": "learning", "course": "learning",
+                  "working on": "project", "building": "project", "studying": "learning"}
+
+
+def _list_item_memory(category: str, item: str) -> dict | None:
+    item = " ".join(item.split()).strip(" .;,")
+    if len(item) < 2:
+        return None
+    if category == "project":
+        # key from the project's name, before "using Angular, Flask ..." / "for ..." details
+        name = re.split(r"(?i)\s+(?:using|with|built with|for|in|on|based on)\s+|\s+[-–(]", item)[0].strip()
+        name = re.sub(r"(?i)\s+project$", "", _ARTICLE.sub("", name)).strip() or item
+        return {"category": "project", "key": slug(name, 50), "content": f"Current project: {item}.",
+                "title": name[:80], "confidence": 0.85}
+    if category == "skill":
+        return {"category": "skill", "key": slug(item), "content": f"Skilled in {item}.", "title": item[:60],
+                "confidence": 0.8}
+    if category == "learning":
+        return {"category": "learning", "key": slug(item), "content": f"Learning {item}.", "title": item[:60],
+                "confidence": 0.8}
+    if category == "goal" and not _SHORT_TERM.search(item):
+        key = slug(re.sub(r"(?i)^(to |become |an? |the )+", "", item), 40)
+        return {"category": "goal", "key": key, "content": f"Goal: {item}.", "title": item[:60], "confidence": 0.8}
+    return None
+
+
+def _extract_lists(message: str) -> tuple[list[dict], str]:
+    """Pull "header + numbered/bulleted lines" blocks out of the message. Returns (memories, remaining text)."""
+    lines = (message or "").splitlines()
+    out, rest, i = [], [], 0
+    while i < len(lines):
+        h = _LIST_HEADER.match(lines[i])
+        if h:
+            word = (h.group("noun") or h.group("verb") or "").lower()
+            category = _LIST_CATEGORY.get(word.rstrip("s") if h.group("noun") else word)
+            if word.startswith("learning"):
+                category = "learning"
+            j, items = i + 1, []
+            while j < len(lines) and (_LIST_ITEM.match(lines[j]) or not lines[j].strip()):
+                if lines[j].strip():
+                    items.append(_LIST_ITEM.match(lines[j]).group("item"))
+                j += 1
+            if category and items:
+                out += [m for m in (_list_item_memory(category, it) for it in items) if m]
+                i = j
+                continue
+            if category == "project" and h.group("rest") and h.group("noun"):
+                # one line: "My current projects are HMIS; Personal AI Assistant" (";" or "," separated)
+                sep = ";" if ";" in h.group("rest") else ","
+                out += [m for m in (_list_item_memory(category, it) for it in
+                                    re.split(rf"\s*{sep}\s*|\s+and\s+(?=[A-Z])", h.group("rest"))) if m]
+                i += 1
+                continue
+        rest.append(lines[i])
+        i += 1
+    return out, "\n".join(rest)
+
+
 def rule_extract(message: str) -> list[dict]:
-    """Deterministic extraction, one sentence at a time (so a value never runs into the next sentence)."""
-    out: list[dict] = []
-    seen = set()
+    """Deterministic extraction: list blocks first, then one sentence at a time (so a value never runs
+    into the next sentence)."""
+    out, message = _extract_lists(message)
+    seen = {(m["category"], m["key"]) for m in out}
     for sentence in re.split(r"(?<=[.!?])\s+|\n+", message or ""):
         sentence = " ".join(sentence.split()).rstrip(" .!")
         if not sentence:
@@ -269,8 +334,10 @@ def extract_and_store(user_id: int, message: str) -> list[dict]:
     try:
         items = ai_extract(user_id, message) if cfg.get("MEMORY_AI_EXTRACTION", True) else None
         method = "ai"
-        if items is None:
-            items, method = _clean(rule_extract(message)), "rules"
+        if not items:  # AI unavailable/failed (None) or found nothing ([]): the rules may still find facts
+            rules = _clean(rule_extract(message))
+            if rules or items is None:
+                items, method = rules, "rules"
         saved = []
         for it in items:
             mem, action = memory_service.upsert_extracted(user_id, it["category"], it["key"], it["content"],

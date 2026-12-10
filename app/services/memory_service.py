@@ -17,6 +17,7 @@ from ..extensions import db
 from ..models import PersonalMemory, User, UserProfile
 from ..models.memory import MEMORY_CATEGORIES
 from ..models.user import LANGUAGES
+from ..utils.datetime_utils import is_valid_timezone
 from ..utils.errors import NotFoundError, ValidationError
 from ..utils.validators import like_pattern
 from .chat_service import HandlerResult, register_context_provider, register_intent
@@ -82,6 +83,11 @@ def update_profile(user_id: int, data: dict) -> dict:
         if data["preferred_language"] not in LANGUAGES:
             raise ValidationError(f"'preferred_language' must be one of {', '.join(LANGUAGES)}.")
         user.preferred_language = data["preferred_language"]
+    if "timezone" in data:
+        # IANA name ("Asia/Kolkata", "Europe/London"): dates, schedules, check-ins and reports use it.
+        if not is_valid_timezone(data["timezone"]):
+            raise ValidationError("'timezone' must be a valid IANA timezone name, e.g. 'Asia/Kolkata'.")
+        user.timezone = data["timezone"]
     db.session.commit()
     return profile_dict(user_id)
 

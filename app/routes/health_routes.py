@@ -27,6 +27,15 @@ def _expected_schema_head() -> str | None:
     return _schema_head
 
 
+def _ai_status() -> dict:
+    try:
+        from ..services import ai_service
+        return ai_service.get_ai().describe()
+    except Exception:  # informational only, never break the health check
+        current_app.logger.warning("Health check: AI provider status unavailable", exc_info=True)
+        return {"provider": None, "configured": False, "available": False, "state": "error"}
+
+
 @bp.get("/health")
 def health():
     db_ok, db_error, schema_revision = True, None, None
@@ -57,6 +66,8 @@ def health():
         # the newer columns (e.g. login -> users.password_hash) will fail until it is.
         "schema_head": schema_head,
         "schema_up_to_date": (schema_revision == schema_head) if (db_ok and schema_head) else None,
+        # Active AI provider and its state (never the key). openai_configured is kept for older clients.
+        "ai": _ai_status(),
         "openai_configured": bool(current_app.config.get("OPENAI_API_KEY")),
         "timezone": current_app.config["TIMEZONE"],
         "server_time_local": now_local().isoformat(timespec="seconds"),

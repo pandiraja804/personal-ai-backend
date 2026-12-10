@@ -81,5 +81,60 @@ def init_admin():
     click.echo(f"init-admin{' SKIPPED' if status == 'skipped' else ''}: {message}")
 
 
+ai_cli = AppGroup("ai", help="Check the AI provider configuration.")
+
+
+@ai_cli.command("check")
+@click.option("--model", default=None, help="Gemini model to verify (default: GEMINI_MODEL).")
+@click.option("--list/--no-list", "show_list", default=True, help="List the Gemini models this key can use.")
+def ai_check(model: str | None, show_list: bool):
+    """Verify the configured provider: models available to the key, and one real test request.
+
+    Never prints the API key. Exit code 1 when the provider cannot answer."""
+    from flask import current_app
+
+    from .services import ai_service
+    from .utils.errors import AIServiceError
+
+    cfg = current_app.config
+    name = ai_service.provider_name(cfg)
+    click.echo(f"AI provider: {name}")
+    if name == "gemini":
+        if not cfg.get("GEMINI_API_KEY"):
+            raise click.ClickException("GEMINI_API_KEY is not set.")
+        model = model or cfg.get("GEMINI_MODEL")
+        lister = ai_service.GeminiService(cfg["GEMINI_API_KEY"], model or "unset", cfg.get("GEMINI_TIMEOUT_SECONDS", 25))
+        try:
+            models = lister.available_models()
+        except Exception as exc:  # report the error class only (messages may echo request details)
+            raise click.ClickException(f"Could not list Gemini models: {exc.__class__.__name__}: "
+                                       f"{getattr(exc, 'status', '') or ''} {getattr(exc, 'code', '') or ''}".strip())
+        names = {m["name"] for m in models}
+        if show_list:
+            click.echo(f"{len(models)} models support generateContent for this key:")
+            for m in sorted(models, key=lambda x: x["name"]):
+                click.echo(f"  {m['name']:<45} in={m['input_token_limit']} out={m['output_token_limit']} "
+                           f"thinking={m['thinking']}")
+        if not model:
+            raise click.ClickException("GEMINI_MODEL is not set. Pick one of the models above.")
+        if model not in names:
+            raise click.ClickException(f"Model '{model}' is not available to this key.")
+        click.echo(f"Model '{model}' is available.")
+        svc = ai_service.GeminiService(cfg["GEMINI_API_KEY"], model, cfg.get("GEMINI_TIMEOUT_SECONDS", 25))
+    else:
+        svc = ai_service.build_ai(cfg)
+    try:
+        text = svc.chat_text("Reply with exactly: OK", [{"role": "user", "content": "Health check"}],
+                             temperature=0, max_tokens=50)
+        data = svc.chat_json("Return a JSON object with key ok set to true.", [{"role": "user", "content": "check"}],
+                             schema_hint='{"ok": true}', max_tokens=100)
+    except AIServiceError as exc:
+        raise click.ClickException(f"Test request failed: {(exc.details or {}).get('reason', exc.code)}: {exc.message}")
+    click.echo(f"Text reply: {text[:80]!r}")
+    click.echo(f"JSON reply: {data}")
+    click.echo("AI provider OK.")
+
+
 def register_commands(app: Flask) -> None:
     app.cli.add_command(auth_cli)
+    app.cli.add_command(ai_cli)
