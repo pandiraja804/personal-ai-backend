@@ -135,6 +135,61 @@ def ai_check(model: str | None, show_list: bool):
     click.echo("AI provider OK.")
 
 
+english_cli = AppGroup("english", help="English Learning Assistant content (shared word list).")
+
+
+def _echo_import(report, report_path: str | None) -> None:
+    from .services.english_import_service import write_rejected_csv
+
+    d = report.to_dict()
+    click.echo(("DRY RUN (nothing written): " if report.dry_run else "") +
+               f"{d['total']} rows: {d['inserted']} new, {d['updated']} updated, {d['unchanged']} unchanged, "
+               f"{d['skipped_existing']} existing skipped, {d['rejected']} rejected.")
+    if report.rejected:
+        if report_path:
+            write_rejected_csv(report, report_path)
+            click.echo(f"Rejected rows written to {report_path}")
+        for r in report.rejected[:20]:
+            click.echo(f"  row {r['row']} ({r['word']}): {r['errors']}")
+        if len(report.rejected) > 20:
+            click.echo(f"  ... and {len(report.rejected) - 20} more" + ("" if report_path else
+                                                                        " (use --report FILE to save all)"))
+
+
+@english_cli.command("import-vocab")
+@click.argument("path", type=click.Path(exists=True, dir_okay=False))
+@click.option("--dry-run", is_flag=True, help="Validate and count only; write nothing.")
+@click.option("--update/--no-update", "update_existing", default=True,
+              help="Update words that already exist (default) or leave them unchanged.")
+@click.option("--source", type=click.Choice(["import", "curated", "generated", "ai"]), default="import")
+@click.option("--unreviewed", is_flag=True, help="Mark imported words as not yet reviewed.")
+@click.option("--report", "report_path", type=click.Path(dir_okay=False), default=None,
+              help="Write rejected rows (row, word, errors) to this CSV file.")
+def import_vocab(path, dry_run, update_existing, source, unreviewed, report_path):
+    """Import words from a CSV or JSON file. Safe to run again: no duplicates are created."""
+    from .services.english_import_service import RowError, import_rows, read_file
+
+    try:
+        rows = read_file(path)
+    except (RowError, ValueError) as exc:
+        raise click.ClickException(f"Could not read {path}: {exc}")
+    report = import_rows(rows, dry_run=dry_run, update_existing=update_existing, source=source,
+                         reviewed=not unreviewed)
+    _echo_import(report, report_path)
+
+
+@english_cli.command("seed-vocab")
+@click.option("--dry-run", is_flag=True, help="Validate and count only; write nothing.")
+def seed_vocab(dry_run):
+    """Load the curated starter word list (app/data/english/vocabulary). Safe to run again."""
+    from .services.english_import_service import import_rows, starter_rows
+
+    # Curated by the developers but not yet checked by a Tamil reviewer: marked unreviewed until approved.
+    report = import_rows(starter_rows(), dry_run=dry_run, source="curated", reviewed=False)
+    _echo_import(report, None)
+
+
 def register_commands(app: Flask) -> None:
     app.cli.add_command(auth_cli)
     app.cli.add_command(ai_cli)
+    app.cli.add_command(english_cli)
