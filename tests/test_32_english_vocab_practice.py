@@ -174,3 +174,55 @@ def test_starter_list_is_admin_only_and_adds_missing_words_only(client, words):
     again = client.post(f"{BASE}/starter", headers=ADMIN).get_json()["data"]
     assert again["inserted"] == 0 and again["total_words"] == first["total_words"]
     assert db.session.scalar(select(func.count(EnglishVocabulary.id))) == first["total_words"]
+
+
+# ---------------------------------------------------------------- larger daily goals (5, 10, 20, 30, 50)
+
+@pytest.mark.parametrize("goal", [5, 10, 20, 30, 50])
+def test_daily_goal_sets_todays_words_progress_and_practice(client, ctx, goal):
+    db.session.add(User(id=1, name="One"))
+    db.session.commit()
+    imp.import_rows(imp.starter_rows(), source="curated", reviewed=False)
+    assert client.patch("/api/v1/english/progress/profile", json={"daily_word_goal": goal}, headers=U1).status_code == 200
+
+    daily = client.get(f"{BASE}/daily", headers=U1).get_json()["data"]
+    ids = [w["id"] for w in daily["words"]]
+    assert daily["goal"] == goal and len(ids) == goal and len(set(ids)) == goal  # no duplicates
+    assert client.get(f"{BASE}/daily", headers=U1).get_json()["data"]["words"] == daily["words"]  # stable
+
+    learn = ids[: goal // 2 + 1]
+    for wid in learn:
+        client.post(f"{BASE}/learned", json={"word_id": wid}, headers=U1)
+    s = client.get(f"{BASE}/stats", headers=U1).get_json()["data"]
+    assert (s["goal"], s["learned_today"], s["remaining_today"], s["learned_total"], s["streak"]) == \
+        (goal, len(learn), goal - len(learn), len(learn), 1)
+    after = client.get(f"{BASE}/daily", headers=U1).get_json()["data"]
+    assert [w["id"] for w in after["words"]] == ids  # learned words stay in today's list, same order
+    assert after["remaining"] == goal - len(learn) and not after["completed"]
+
+    qs = client.get(f"{BASE}/practice?source=today&limit={goal}", headers=U1).get_json()["data"]
+    assert qs["total"] == goal and {q["word_id"] for q in qs["questions"]} == set(ids)
+
+    for wid in ids[len(learn):]:
+        client.post(f"{BASE}/learned", json={"word_id": wid}, headers=U1)
+    done = client.get(f"{BASE}/stats", headers=U1).get_json()["data"]
+    assert done["goal_completed"] and done["learned_today"] == goal and done["remaining_today"] == 0
+
+
+def test_lowering_the_goal_keeps_progress(client, ctx):
+    db.session.add(User(id=1, name="One"))
+    db.session.commit()
+    imp.import_rows(imp.starter_rows(), source="curated", reviewed=False)
+    client.patch("/api/v1/english/progress/profile", json={"daily_word_goal": 20}, headers=U1)
+    ids = [w["id"] for w in client.get(f"{BASE}/daily", headers=U1).get_json()["data"]["words"]]
+    for wid in ids[:12]:
+        client.post(f"{BASE}/learned", json={"word_id": wid}, headers=U1)
+    client.patch("/api/v1/english/progress/profile", json={"daily_word_goal": 10}, headers=U1)
+    d = client.get(f"{BASE}/daily", headers=U1).get_json()["data"]
+    assert d["learned_today"] == 12 and d["remaining"] == 0 and d["completed"]
+    assert client.get(f"{BASE}/stats", headers=U1).get_json()["data"]["learned_total"] == 12
+
+
+def test_practice_limit_follows_the_largest_goal(client, words):
+    assert client.get(f"{BASE}/practice?limit=50", headers=U1).status_code == 200
+    assert client.get(f"{BASE}/practice?limit=51", headers=U1).status_code == 422

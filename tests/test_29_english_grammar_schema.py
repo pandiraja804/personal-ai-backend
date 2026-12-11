@@ -9,6 +9,7 @@ from app.models import (EnglishGrammarCategory, EnglishGrammarLesson, EnglishQue
                         EnglishQuizQuestion, EnglishUserProgress, User)
 
 STAGE1, STAGE3 = "a1e5c7b9d2f4", "d9e3b7a1c5f2"
+HEAD = "b6c2e4f8a1d3"  # latest revision (english daily goal options), built on STAGE3
 
 
 @pytest.fixture
@@ -65,7 +66,7 @@ def test_new_tables_and_columns_exist_and_unused_columns_are_gone(ctx):
     checks = {c["name"] for c in insp.get_check_constraints("english_quiz_attempts")}
     assert "ck_english_quiz_attempts_mode" in checks
     with db.engine.connect() as c:
-        assert c.execute(text("SELECT version_num FROM alembic_version")).scalar() == STAGE3
+        assert c.execute(text("SELECT version_num FROM alembic_version")).scalar() == HEAD
 
 
 def test_existing_stage1_and_stage2_indexes_are_untouched(ctx):
@@ -189,7 +190,7 @@ def test_migration_round_trip_and_data_guards(app, ctx, capfd):
         with pytest.raises(SystemExit):  # flask_migrate logs the guard's RuntimeError and exits
             downgrade(revision=STAGE1)
         assert "english_grammar_categories: 1 row" in capfd.readouterr().err
-        assert _version() == STAGE3 and "category_id" in _columns("english_grammar_lessons")
+        assert _version() == HEAD and "category_id" in _columns("english_grammar_lessons")  # rolled back whole
         with db.engine.begin() as c:
             c.execute(text("DELETE FROM english_grammar_categories"))
 
@@ -215,5 +216,5 @@ def test_migration_round_trip_and_data_guards(app, ctx, capfd):
     finally:
         db.session.remove()
         upgrade()
-    assert _version() == STAGE3
+    assert _version() == HEAD
     assert {"category_id", "rules", "forms", "is_reviewed"} <= _columns("english_grammar_lessons")

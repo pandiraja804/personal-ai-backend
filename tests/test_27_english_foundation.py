@@ -149,7 +149,14 @@ def test_profile_created_with_defaults(client):
     d = body["data"]
     assert (d["level"], d["daily_word_goal"], d["explanation_language"], d["current_streak"]) == \
         ("beginner", 5, "tamil", 0)
-    assert d["options"]["daily_word_goal"] == [5, 10]
+    assert d["options"]["daily_word_goal"] == [5, 10, 20, 30, 50]
+
+
+@pytest.mark.parametrize("goal", [5, 10, 20, 30, 50])
+def test_every_daily_goal_option_is_saved(client, goal):
+    s, body = api(client, "patch", {"daily_word_goal": goal})
+    assert s == 200 and body["data"]["daily_word_goal"] == goal
+    assert api(client, "get")[1]["data"]["daily_word_goal"] == goal  # stored, not just echoed
 
 
 def test_profile_update(client):
@@ -160,6 +167,7 @@ def test_profile_update(client):
 
 
 @pytest.mark.parametrize("body", [{"level": "expert"}, {"daily_word_goal": 7}, {"daily_word_goal": True},
+                                  {"daily_word_goal": 15}, {"daily_word_goal": 60}, {"daily_word_goal": 0},
                                   {"daily_word_goal": "5"}, {"explanation_language": "hindi"},
                                   {"current_streak": 99}, {}])
 def test_profile_update_is_validated(client, body):

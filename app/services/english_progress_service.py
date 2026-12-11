@@ -66,7 +66,7 @@ def update_profile(user_id: int, data: dict) -> dict:
     if "daily_word_goal" in data:
         goal = data["daily_word_goal"]
         if isinstance(goal, bool) or goal not in DAILY_WORD_GOALS:
-            raise ValidationError("'daily_word_goal' must be 5 or 10.")
+            raise ValidationError(f"'daily_word_goal' must be one of: {', '.join(map(str, DAILY_WORD_GOALS))}.")
         changes["daily_word_goal"] = int(goal)
     if "explanation_language" in data:
         if data["explanation_language"] not in EXPLANATION_LANGUAGES:

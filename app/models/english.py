@@ -21,7 +21,7 @@ CONTENT_SOURCES = ("curated", "import", "generated", "ai")
 QUESTION_TYPES = ("multiple_choice", "fill_blank", "sentence_correction", "word_meaning", "grammar",
                   "rearrange", "identify_error", "translate")
 EXPLANATION_LANGUAGES = ("english", "tamil", "tanglish")
-DAILY_WORD_GOALS = (5, 10)
+DAILY_WORD_GOALS = (5, 10, 20, 30, 50)
 PROGRESS_ITEM_TYPES = ("word", "lesson")
 PROGRESS_STATUSES = ("learning", "learned", "completed")
 ATTEMPT_STATUSES = ("started", "completed")
@@ -165,7 +165,8 @@ class EnglishLearnerProfile(TimestampMixin, db.Model):
         CheckConstraint(in_check("level", LEVELS), name="ck_english_learner_profiles_level"),
         CheckConstraint(in_check("explanation_language", EXPLANATION_LANGUAGES),
                         name="ck_english_learner_profiles_language"),
-        CheckConstraint("daily_word_goal IN (5, 10)", name="ck_english_learner_profiles_goal"),
+        CheckConstraint(f"daily_word_goal IN ({', '.join(map(str, DAILY_WORD_GOALS))})",
+                        name="ck_english_learner_profiles_goal"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)

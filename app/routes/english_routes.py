@@ -112,7 +112,8 @@ def vocabulary_practice():
     raw_types = request.args.get("types")
     types = [t.strip() for t in raw_types.split(",") if t.strip()] if raw_types else None
     return success(practice.build_practice(uid, source=request.args.get("source", "words" if word_ids else "today"),
-                                           word_ids=word_ids, limit=parse_int(request.args.get("limit", 10), "limit", 1, 20),
+                                           word_ids=word_ids, limit=parse_int(request.args.get("limit", 10), "limit", 1,
+                                                                                    practice.MAX_QUESTIONS),
                                            types=types))
 
 

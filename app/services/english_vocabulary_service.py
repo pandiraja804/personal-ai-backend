@@ -3,7 +3,7 @@
 Words are shared by every user; what a user has saved, learned and reviewed is stored per user
 (english_saved_words / english_user_progress, always filtered by user_id).
 
-- Daily words: the learner's daily goal (5 or 10). Words learned today stay in today's list, the rest
+- Daily words: the learner's daily goal (5, 10, 20, 30 or 50). Words learned today stay in today's list, the rest
   is filled with the next unlearned words at the learner's level (most common first), so the list is
   stable through the day and today's progress = words learned today / goal.
 - Word of the day: the same word for everyone on a given calendar day (in each user's timezone).
