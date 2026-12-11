@@ -294,10 +294,15 @@ def record_review(user_id: int, word_id, remembered) -> dict:
 
 # ---------------------------------------------------------------- shared content editing (admins only)
 
-def require_admin() -> None:
+def is_admin() -> bool:
     from ..utils.current_user import get_current_user
-    if getattr(get_current_user(), "role", None) != "admin":
-        raise AppError("Only an administrator can change the shared word list.", status=403, code="FORBIDDEN")
+    return getattr(get_current_user(), "role", None) == "admin"
+
+
+def require_admin(message: str = "Only an administrator can change the shared word list.") -> None:
+    """Shared English content (word list, grammar) is changed by administrators only."""
+    if not is_admin():
+        raise AppError(message, status=403, code="FORBIDDEN")
 
 
 def _clean_entry(data: dict) -> dict:

@@ -6,8 +6,8 @@ from sqlalchemy import inspect
 from sqlalchemy.exc import IntegrityError
 
 from app.extensions import db
-from app.models import (EnglishConversation, EnglishConversationMessage, EnglishGrammarLesson, EnglishLearnerProfile,
-                        EnglishSavedWord, EnglishUserProgress, EnglishVocabulary, User)
+from app.models import (EnglishConversation, EnglishConversationMessage, EnglishGrammarCategory, EnglishGrammarLesson,
+                        EnglishLearnerProfile, EnglishSavedWord, EnglishUserProgress, EnglishVocabulary, User)
 from app.models.english import normalize_word
 from app.services import english_progress_service as progress
 
@@ -22,7 +22,10 @@ def word(w="Abandon", pos="verb", **kw):
 
 
 def lesson(slug="present-tense"):
-    return EnglishGrammarLesson(slug=slug, level="beginner", order_index=1, title="Present Tense",
+    cat = EnglishGrammarCategory(slug=f"cat-{slug}", name="Tenses", name_ta="...")  # lessons need a category (stage 3)
+    db.session.add(cat)
+    db.session.flush()
+    return EnglishGrammarLesson(slug=slug, category_id=cat.id, level="beginner", order_index=1, title="Present Tense",
                                 explanation_en="...", explanation_ta="...")
 
 
