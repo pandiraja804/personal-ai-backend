@@ -7,8 +7,10 @@ signed-in user only; the word list itself is shared and can be changed only by a
 from flask import Blueprint, request
 
 from ..services import english_progress_service as progress
+from ..services import english_vocab_practice_service as practice
 from ..services import english_vocabulary_service as vocab
 from ..utils.current_user import get_current_user_id
+from ..utils.errors import ValidationError
 from ..utils.response import success
 from ..utils.validators import get_json_body, pagination_args, parse_int
 
@@ -89,6 +91,44 @@ def unsave_word(word_id):
 def mark_learned():
     body = get_json_body()
     return success(vocab.set_learned(get_current_user_id(), body.get("word_id"), body.get("learned", True)))
+
+
+@bp.get("/english/vocabulary/stats")
+def vocabulary_stats():
+    return success(practice.stats(get_current_user_id()))
+
+
+@bp.get("/english/vocabulary/practice")
+def vocabulary_practice():
+    """?source=today|learned|difficult|words, word_ids=1,2 (source=words), limit, types=meaning,word,..."""
+    uid = get_current_user_id()
+    word_ids = None
+    raw_ids = request.args.get("word_ids")
+    if raw_ids:
+        try:
+            word_ids = [int(x) for x in raw_ids.split(",") if x.strip()]
+        except ValueError:
+            raise ValidationError("'word_ids' must be a comma-separated list of word ids.")
+    raw_types = request.args.get("types")
+    types = [t.strip() for t in raw_types.split(",") if t.strip()] if raw_types else None
+    return success(practice.build_practice(uid, source=request.args.get("source", "words" if word_ids else "today"),
+                                           word_ids=word_ids, limit=parse_int(request.args.get("limit", 10), "limit", 1, 20),
+                                           types=types))
+
+
+@bp.post("/english/vocabulary/practice/answer")
+def vocabulary_practice_answer():
+    body = get_json_body()
+    return success(practice.check_answer(get_current_user_id(), body.get("word_id"), body.get("type"),
+                                         body.get("answer")))
+
+
+# Loads the curated starter list shipped with the backend: administrators only, adds missing words only.
+@bp.post("/english/vocabulary/starter")
+def load_starter_vocabulary():
+    get_current_user_id()
+    vocab.require_admin()
+    return success(practice.load_starter_words())
 
 
 @bp.get("/english/vocabulary/<int:word_id>")
